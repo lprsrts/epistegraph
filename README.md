@@ -13,10 +13,10 @@ A language model picks and connects the passages. Nothing it writes about them i
 
 ## Start
 
-You need [uv](https://docs.astral.sh/uv/), git and a terminal:
+You need [uv](https://docs.astral.sh/uv/) and a terminal:
 
 ```bash
-uv tool install git+https://github.com/lprsrts/epistegraph
+uv tool install epistegraph
 epistegraph models use search here     # the model that finds passages, on this computer
 epistegraph models use rerank here     # the model that puts them in order
 epistegraph models install pdf         # Docling, for PDF, Office, web and e-book files, about 2 GB
@@ -116,7 +116,7 @@ flowchart TD
 
 [Docling](https://github.com/docling-project/docling) reads what is not plain text. Older Office files (`.ppt`, `.xls`, and off the Mac also `.doc` and `.rtf`) need LibreOffice. Pictures in a folder are passed over, because most are icons and photos: name them to have them read.
 
-A wiki is read article by article and split into sources of up to 20,000 articles. Enter opens the article on its site. Quantities, fractions and dates that a wiki writes with templates are written out; boxes and notes to authors are left out. Each million passages takes about 4 GB on the disk and, at 140 passages a second, two hours for the vectors, so start with a small one such as Simple English. Another computer can hold it for you, see [below](#a-library-on-another-computer).
+A wiki is read article by article and split into sources of up to 20,000 articles. Enter opens the article on its site. Quantities, fractions and dates that a wiki writes with templates are written out; boxes and notes to authors are left out. Each million passages takes about 5 GB on the disk and, at 140 passages a second, two hours for the vectors, so start with a small one such as Simple English. Another computer can hold it for you, see [below](#a-library-on-another-computer).
 
 A changed file is read again, a moved one keeps its place. In a git repository it leaves out what git ignores.
 
@@ -155,7 +155,7 @@ A large library, such as a Wikipedia, can stay on a computer that you reach with
 On the other computer, which runs macOS or Linux, install Epistegraph and add the files:
 
 ```bash
-uv tool install git+https://github.com/lprsrts/epistegraph
+uv tool install epistegraph
 epistegraph models install documents       # Docling without PDF files, about 200 MB; `pdf` for all
 epistegraph add simplewiki-20261201-pages-articles.xml.bz2
 ```
@@ -252,4 +252,4 @@ Everything else is in the home folder: the text of your sources, the map, the se
 
 ## License
 
-[MIT](LICENSE).
+[MIT](https://github.com/lprsrts/epistegraph/blob/main/LICENSE).
