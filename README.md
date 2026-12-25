@@ -1,0 +1,255 @@
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="https://epistegraph.com/images/name-sky-black.png">
+  <img src="https://epistegraph.com/images/name-sky-white.png" alt="The name epistegraph, written in the nodes and links of a wide graph">
+</picture>
+
+# Epistegraph
+
+I study from books, papers, lecture notes and my own code, and when I have a question I want to read the passages that settle it, not a model's opinion of them. Epistegraph finds those passages and puts them in the order in which they build on each other. The reasoning stays with you.
+
+Ask why a motor turns, and you get the passage that says it, then the passage with the law it uses, then the one that defines the field in that law. That chain is the epistegraph. You can read it from the foundations up to your question, or open it from the question down.
+
+A language model picks and connects the passages. Nothing it writes about them is shown including answers, summaries, explanations. You can write down your own reasoning, and Epistegraph puts your sources beside it. It does not tell you whether you are right or wrong.
+
+## Start
+
+You need [uv](https://docs.astral.sh/uv/), git and a terminal:
+
+```bash
+uv tool install git+https://github.com/lprsrts/epistegraph
+epistegraph models use search here     # the model that finds passages, on this computer
+epistegraph models use rerank here     # the model that puts them in order
+epistegraph models install pdf         # Docling, for PDF, Office, web and e-book files, about 2 GB
+```
+
+Then choose the model that reads. It can use a plan that you already have, or a key:
+
+```bash
+epistegraph set read_model claude-agent:MODEL      # the sign-in of Claude Code
+epistegraph login openai-chatgpt                   # or a ChatGPT plan: openai-chatgpt:MODEL
+epistegraph login anthropic                        # or a key: anthropic:MODEL
+```
+
+Add something to search in, and open the screen:
+
+```bash
+epistegraph add ~/books/*.pdf ~/dev/project
+epistegraph tui
+```
+
+`uv tool upgrade epistegraph` brings a newer version. The [website](https://epistegraph.com) shows the screen, and the [wiki](https://github.com/lprsrts/epistegraph/wiki) has a guide for each part, how the search works, and what was measured.
+
+## On the screen
+
+Type a question and press Enter. Type `/` for the commands. The closest one stays on top even when you mistype it. These are the ones you will use most:
+
+| Command | What it does |
+| --- | --- |
+| `/reason` | write your own reasoning, with your sources beside it |
+| `/open` | everything you left open: phrases without a passage, questions you did not reason about |
+| `/library` | search only in some sources, for a course, an exam or a topic |
+| `/compute` | an integral, a differential equation, a matrix |
+| `/add`, `/sources` | read more files, look after those that are there |
+| `/models` | what each model does, where it runs, whether it works |
+| `/theme` | the colours of the screen, shown as you go through the list |
+
+`/help` shows the others and every key. In a search:
+
+| Key | What it does |
+| --- | --- |
+| Ctrl+P | turns between the path and the graph |
+| Right, Left | in the graph: opens and closes a passage |
+| Enter on an open phrase | pressed twice, looks for a passage that gives it |
+| Ctrl+R | writes your own reasoning about the chosen passage, or about the question |
+| Enter | opens the source: the page of a PDF or a wiki article in the browser, the line of any other file in Zed, VS Code, Cursor or Sublime Text |
+| any letter | starts a question about the chosen passage |
+| Ctrl+K | notes the chosen passage as known, or takes that back |
+| Ctrl+N | leaves the search, so that the next question starts a new one |
+| Ctrl+O | lists your searches |
+| Escape | closes a list, or stops the search. What was found until then is kept |
+
+A question can go on from what you see, so "why?" is enough. Everything you find is kept, and later searches build on it.
+
+The colours mean the same in every theme: one for the phrases that connect passages, one for what is missing, and one for what you wrote yourself. By default the screen follows your terminal, `night` when it is dark and `paper` when it is light.
+
+In Ghostty and kitty, passages of a PDF file appear as they are printed, with their formulas. Other terminals show the text, where formulas are often broken. Enter opens the page.
+
+## Without the screen
+
+```bash
+epistegraph ask "Why ...?"              # the passages, in the order to read them
+epistegraph ask --after 3 "But ...?"    # go on from search 3
+epistegraph reason 3 "I think ..."      # your reasoning on search 3
+epistegraph show 3 --json               # the whole search, for another program
+epistegraph add                         # what is new in the folders you added
+epistegraph compute "integrate(x**3/(exp(x) - 1), (x, 0, oo))"
+```
+
+`epistegraph --help` lists the rest.
+
+## How a search goes
+
+```mermaid
+flowchart TD
+    files["Sources: PDF, Office, web, text, code, wikis"] -->|"add"| passages["Passages, one per paragraph"]
+    passages -->|"build"| map["Map: one vector per passage"]
+    question["Question"] --> near["Passages near it"]
+    map --> near
+    near -->|"the model chooses, and judges each choice"| chosen["Passages that the question turns on"]
+    chosen --> phrases["Phrases that they use without giving them"]
+    phrases -->|"numbers such as (7.36), the text around, the nearest passages"| near
+    chosen --> path["The path from the foundations to the question"]
+```
+
+- Code finds every quote again in its source, letter for letter. What is not there is thrown away.
+- A phrase that no passage explains stays in the graph, marked as not found. So you see where your sources end.
+- A question takes at most 8 calls to the reading model. One more phrase, or one reasoning of yours, takes at most 3.
+- Up to three figures that fit the question stand below the passages.
+
+## What it reads
+
+- PDF files, also scanned ones, and pictures of pages (PNG, JPEG, TIFF and others)
+- Markdown, plain text, LaTeX, and code in any language with the usual indentation
+- Word, PowerPoint, Excel, OpenDocument, Pages, Keynote and Numbers files, and CSV tables of up to 5,000 rows
+- web pages that you saved, EPUB books, papers in JATS XML, mail and calendar files
+- a whole Wikipedia, from the `pages-articles` file of its [dumps](https://dumps.wikimedia.org)
+
+[Docling](https://github.com/docling-project/docling) reads what is not plain text. Older Office files (`.ppt`, `.xls`, and off the Mac also `.doc` and `.rtf`) need LibreOffice. Pictures in a folder are passed over, because most are icons and photos: name them to have them read.
+
+A wiki is read article by article and split into sources of up to 20,000 articles. Enter opens the article on its site. Quantities, fractions and dates that a wiki writes with templates are written out; boxes and notes to authors are left out. Each million passages takes about 4 GB on the disk and, at 140 passages a second, two hours for the vectors, so start with a small one such as Simple English. Another computer can hold it for you, see [below](#a-library-on-another-computer).
+
+A changed file is read again, a moved one keeps its place. In a git repository it leaves out what git ignores.
+
+The passages near a question are sent to the provider of your reading model. So `.env` files, key files, files that hold a private key, and notes with a word like "password" or "secret" in their name are left out. This looks at names, not for passwords inside other files. `add` says what it left out, and why.
+
+## Computing
+
+`/compute` hands an expression to [SymPy](https://www.sympy.org). You can also write words or LaTeX: then the model writes the expression, you see it as a formula, and nothing is computed until you agree. Integrals and solutions are tested afterwards, and the result says how. Without such a line no test was made.
+
+What is known of a name stands behind `where`, as in `integrate(exp(-a*x**2), (x, -oo, oo)) where a positive`. An expression is never run as Python.
+
+## Where the models run
+
+Three small models find passages, put them in order and look at figures without a caption. The third is only needed while you add sources. Each runs where you like, and `/models` changes it:
+
+- **On this computer.** Epistegraph downloads the model from Hugging Face and runs it with [llama.cpp](https://github.com/ggml-org/llama.cpp). When llama.cpp is not there, one fixed build of it is downloaded too. Every download is compared with a checksum. The model starts when it is needed and ends with Epistegraph.
+- **On another computer** that you reach with ssh, without a password. Its server is expected at a port there. When it is a Docker container, Epistegraph can start and stop it.
+- **At an address**, for a server that you started yourself or a paid service. It must speak the OpenAI form for embeddings and figures, and the form of `/v1/rerank` for the order. A key for it is only sent over https or to this computer.
+
+```bash
+epistegraph models                                  # what each does, where it runs, whether it works
+epistegraph models use search here                  # find passages with a model on this computer
+epistegraph models use rerank HOST                  # reach the server of that computer with ssh
+epistegraph models use search https://... MODEL     # a server at an address
+epistegraph models start figures                    # start the container on the other computer
+```
+
+A model is tried before the change is kept. Vectors of two models cannot be compared, so a model that finds passages is first compared with some passages of your library. When it is the same model, nothing else happens. When it is another one, the library has to be embedded again. You are asked first, with about how long it takes, and you search with the old model until the new vectors are complete.
+
+The reading model is called through [Pydantic AI](https://github.com/pydantic/pydantic-ai) and is always named by you, there is no default. A key can also come from the variable of its provider, such as `ANTHROPIC_API_KEY`. Keys and sign-ins that you keep are in `~/.config/epistegraph/auth.json`, which only you can read. With a key each call costs money, and `ask` prints the tokens of every call. A Claude plan [may be used](https://code.claude.com/docs/en/legal-and-compliance) this way for yourself, not for a product for others. OpenAI [allows](https://developers.openai.com/siwc/token-sharing-open-source) its sign-in in open-source apps that run on your own computer.
+
+## A library on another computer
+
+A large library, such as a Wikipedia, can stay on a computer that you reach with ssh. It reads the files, keeps the passages and searches in them, and only the passages that were found are sent to yours. Your own books stay where they are, and a question is asked in both.
+
+On the other computer, which runs macOS or Linux, install Epistegraph and add the files:
+
+```bash
+uv tool install git+https://github.com/lprsrts/epistegraph
+epistegraph models install documents       # Docling without PDF files, about 200 MB; `pdf` for all
+epistegraph add simplewiki-20261201-pages-articles.xml.bz2
+```
+
+On yours, name it as ssh does:
+
+```bash
+epistegraph set library_on HOST
+epistegraph sources                        # lists what is there too
+epistegraph there add FILE                 # runs a command of Epistegraph on that computer
+```
+
+Both must find passages with the same model. The connection is that of ssh, no port is opened, and nothing can be changed through a search. When the computer is off, your own sources are searched alone, and the search says so. `/library` limits questions to some sources, here or there.
+
+Enter opens a wiki article on its site. Other files stay on that computer, so their passages are shown as text and cannot be opened from yours, and figures are only looked for in the sources that are here.
+
+## Finding your way in the code
+
+```bash
+git clone https://github.com/lprsrts/epistegraph
+cd epistegraph
+uv tool install --editable .
+```
+
+The command then runs the code of this folder. Run the last line again with `--reinstall` when `pyproject.toml` names a new package.
+
+The folders follow a question on its way:
+
+```text
+src/epistegraph/
+  sources/   from a file to passages
+    intake.py      takes files in, keeps the map up to date, takes them out again
+    readers/       one program for each kind of file
+    source.py      splits a text into passages and writes the map
+    map.py         finds the passages near a question
+    far.py         the same in the library of another computer
+    figures.py     the same for figures
+    libraries.py   choices of sources with a name
+    link.py        opens a file at the page of a passage
+  search/    from a question back to what it rests on
+    backward.py    the search, with every prompt it uses
+    trail.py       keeps searches, reasoning and what you know
+    desk.py        what the screen and the commands both do with a search
+    compute.py     SymPy, behind a list of allowed names
+  models/    what each model is for, where it runs, how it is asked
+    jobs.py        the jobs, the models that can do them, and the way to each
+    reading.py     the one place where a prompt is sent to the reading model
+    manage.py      what `/models` does
+  screen/    what `epistegraph tui` shows
+    tui.py         the screen and its keys
+    commands.py    the slash commands and their lists
+    originals.py   passages as they are printed
+    looks.py       the themes, and which colour means what
+  cli.py     the commands of the terminal
+  store.py   the tables with your searches
+```
+
+Start with `search/backward.py`. It is the idea of the whole program, and the rest serves it.
+
+A few words mean one thing everywhere, in the code too: a **source** is one file that was read, a **passage** one paragraph of its author, the **map** all passages with their vectors, a **phrase** a few words that name something a passage uses without giving it, and the **path** the passages of a search in the order to read them.
+
+## What it cannot do
+
+- The model can choose a wrong passage or miss one that is there. Two searches for the same question can differ.
+- It looks for phrases in English and German only.
+- Audio, video and notebooks are not read yet. The LaTeX in Markdown, Office files, web pages and wikis is shown as it is written.
+- Slides, documents and web pages open at their start, with the number of the slide or part beside it. Their pictures are not looked at.
+- Displayed formulas in scans are left out, because they come out wrong, and in some books they are drawings without a text. The printed passage shows them, and its text has […] in their place, so the model does not see what they say. `add --formulas` reads those that the reader finds, at more than a minute a page.
+- After an update that splits sources into passages in a better way, `epistegraph build` says so, and `epistegraph build --again` does it for the sources that are there. No file is read again for that.
+- It is used on macOS. On Linux it has read, kept and searched a Wikipedia, but the screen was not used there yet. It is written for Windows too, but was not run there. Windows has no terminal that shows the printed passages. On a Mac with an Intel processor, install llama.cpp yourself.
+
+## Settings and data
+
+`epistegraph status` shows every setting and where it comes from, `epistegraph set NAME VALUE` keeps one. An environment variable wins over a kept value.
+
+| Name | Variable | Default | Meaning |
+| --- | --- | --- | --- |
+| `home` | `EPISTEGRAPH_HOME` | `~/.local/share/epistegraph` | the folder with all data |
+| `embed_on` | `EPISTEGRAPH_EMBED_ON` | what `embed_ssh` says | where the model that finds passages runs: `here`, `direct` for its address, or a host for ssh |
+| `embed_file` | `EPISTEGRAPH_EMBED_FILE` | `qwen3-embedding-0.6b` | the model that runs here, by its name or as a GGUF file |
+| `embed_url` | `EPISTEGRAPH_EMBED_URL` | `http://127.0.0.1:8090/v1/embeddings` | its server, when it does not run here |
+| `embed_ssh` | `EPISTEGRAPH_EMBED_SSH` | not set | the host for every model that has no place of its own |
+| `embed_model` | `EPISTEGRAPH_EMBED_MODEL` | `qwen3-embedding-4k` | its name on the server. Change it with `models use`, because the library has to fit it |
+| `rerank_on`, `_file`, `_url`, `_model` | `EPISTEGRAPH_RERANK_ON`, ... | port 8091, `qwen3-reranker-0.6b` | the same for the model that puts passages in order |
+| `vision_on`, `_file`, `_url`, `_model` | `EPISTEGRAPH_VISION_ON`, ... | port 8092, `qwen3-vl-4b` | the same for the model that looks at figures |
+| `read_model` | `EPISTEGRAPH_READ_MODEL` | not set: no question is answered | the model that searches, as `provider:model` |
+| `theme` | `EPISTEGRAPH_THEME` | `auto` | the look of the screen, by its name in `/theme` |
+| `library_on` | `EPISTEGRAPH_LIBRARY_ON` | not set | the computer with a further library, by its name for ssh |
+| `reader` | `EPISTEGRAPH_READER` | the one in `docling/venv` in the home folder | the Python of the environment with Docling |
+
+The settings file and the kept keys and sign-ins are not in the home folder. They are `epistegraph/settings.json` and `epistegraph/auth.json` under `XDG_CONFIG_HOME`, by default under `~/.config`.
+
+Everything else is in the home folder: the text of your sources, the map, the searches in `state.sqlite`, and the models. Your files stay where they are and are never changed.
+
+## License
+
+[MIT](LICENSE).

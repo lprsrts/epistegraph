@@ -1,0 +1,49 @@
+[project]
+name = "epistegraph"
+version = "0.1.0"
+description = "Find the passages in your own books, papers and notes that a question rests on."
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Alper Sarıtaş" }]
+keywords = ["search", "terminal", "tui", "pdf", "studying", "embeddings"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Console",
+    "Intended Audience :: Education",
+    "Intended Audience :: Science/Research",
+    "Operating System :: MacOS",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Text Processing :: Indexing",
+]
+requires-python = ">=3.13"
+dependencies = [
+    "markdown-it-py>=4.0.0",
+    "numpy",
+    "pydantic-ai-slim[anthropic,claude-agent,google,openai]>=2.84.0",
+    "resvg-py>=0.6.0",
+    "sympy>=1.14.0",
+    "textual>=8.2.8",
+    "ziamath>=0.13",
+]
+
+[project.urls]
+Homepage = "https://epistegraph.com"
+Documentation = "https://github.com/lprsrts/epistegraph/wiki"
+Repository = "https://github.com/lprsrts/epistegraph"
+Issues = "https://github.com/lprsrts/epistegraph/issues"
+
+[project.scripts]
+epistegraph = "epistegraph.cli:main"
+
+[build-system]
+requires = ["uv_build>=0.13.9,<0.14"]
+build-backend = "uv_build"
+
+[tool.ruff]
+line-length = 100
+target-version = "py313"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]

@@ -1,0 +1,913 @@
+"""The slash commands of `epistegraph tui`, each with the pickers that it opens."""
+
+import dataclasses
+import re
+import time
+import webbrowser
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
+from functools import partial
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+from urllib.parse import urlsplit
+
+from .. import config
+from ..models import download, install, jobs, local, manage
+from ..sources import far, figures, files, intake, libraries, source
+from ..wording import count, why_failed
+from . import looks
+from .picker import Choice, Picker
+
+if TYPE_CHECKING:
+    from .tui import Tui
+
+_ABOUT = {
+    "home": "the folder with your sources, searches and everything made from them",
+    "read_model": "the model that selects and connects the passages",
+    "library_on": "another computer that holds a further library, by its name for ssh",
+    "reader": "the Python with Docling, which reads PDF files",
+}
+_LOOKS = {"night": "dark, in the colours of the owl", "paper": "light, the same by day"}
+_LIKELY = ("anthropic", "openai", "google")  # shown also when nothing is kept for them
+_OTHERS = ("mistral", "groq", "deepseek", "xai", "cerebras", "cohere", "moonshotai", "zai")
+
+
+@dataclass(frozen=True, slots=True)
+class Command:
+    name: str
+    about: str
+    run: Callable[[], None]
+
+
+class Commands:
+    def __init__(self, app: "Tui") -> None:
+        self._app = app
+        self.every = [
+            Command("new", "leave this search and start another", app.action_new),
+            Command("searches", "open an earlier search", self.searches),
+            Command("open", "see what is still open in all your searches", self.open),
+            Command("library", "choose what is searched, or make a library", self.library),
+            Command(
+                "reason",
+                "write your own reasoning, and see your sources beside it",
+                app.action_reason,
+            ),
+            Command(
+                "compute",
+                "integrals, equations and more, in words, LaTeX or as an expression",
+                app.start_sum,
+            ),
+            Command("path", "show the passages in reading order", lambda: app.show_as(True)),
+            Command("graph", "show what each passage rests on", lambda: app.show_as(False)),
+            Command("model", "choose the model that selects the passages", self.model),
+            Command("models", "see and change every model, and where it runs", self.every_model),
+            Command("sources", "see, open, add or remove books and files", self.sources),
+            Command("add", "read files or a folder", self.add),
+            Command("known", "see what you noted as known, and take it back", self.known),
+            Command("status", "what is ready, and what the last work did", self.status),
+            Command("theme", "change the colours of the screen", self.theme),
+            Command("settings", "see and change every setting", self.settings),
+            Command("login", "sign in, or keep a key for a model provider", self.login),
+            Command("logout", "remove a kept key or sign-in", self.logout),
+            Command("stop", "stop the work", self.stop),
+            Command("help", "the keys", self.help),
+            Command("quit", "leave", app.exit),
+        ]
+        self.menu = Picker(
+            "Commands",
+            lambda command: command.run(),
+            [Choice(some, f"/{some.name}", some.about) for some in self.every],
+            always=True,
+        )
+
+    def named(self, name: str) -> Command | None:
+        return next((some for some in self.every if some.name == name.casefold()), None)
+
+    def _soon(self, picker: Picker, look: Callable[[], Sequence[Choice]]) -> None:
+        """Show a picker at once, and its choices when they are looked up."""
+
+        def put(choices: Sequence[Choice]) -> None:
+            picker.choices, picker.loading = choices, ""
+            self._app.refresh_picker(picker)
+
+        picker.loading = picker.loading or "One moment …"
+        self._app.pick(picker)
+        self._app.later(look, put)
+
+    def _sure(self, question: str, yes: str, run: Callable[[], None], back: Callable | None = None):
+        """Ask before something that cannot be taken back. The first choice is not to do it."""
+        choices = [Choice(None, "No", "leave it as it is"), Choice(run, "Yes", yes)]
+        self._app.pick(Picker(question, lambda run: run() if run else None, choices, back=back))
+
+    # Searches and what is known.
+
+    def searches(self) -> None:
+        kept = self._app.desk.kept()
+        choices = [
+            Choice(
+                some.id, f"{'  ' * some.depth}{some.question}", f"{some.at[:10]}  {some.library}"
+            )
+            for some in kept
+        ]
+        where = f" in {self._app.desk.library.name}" if self._app.desk.library else ""
+        self._app.pick(Picker(f"Your searches{where}", self._app.load, choices, none="None yet."))
+
+    def open(self) -> None:
+        def look() -> list[Choice]:
+            choices = []
+            for some in self._app.desk.left():
+                if some.need is None:
+                    title, about = some.question, "you wrote no reasoning yet"
+                else:
+                    title = f"“{some.words}”" if some.words else some.question
+                    said = "not found" if some.looked else "not looked for yet"
+                    about = f"{said}, in {some.title}"
+                choices.append(Choice(some, title, about))
+            return choices
+
+        where = f" in {self._app.desk.library.name}" if self._app.desk.library else ""
+        picker = Picker(
+            f"Still open{where}",
+            lambda some: self._app.load(some.search, some.need),
+            none="Nothing is open.",
+        )
+        self._soon(picker, look)
+
+    def known(self) -> None:
+        choices = [
+            Choice(id, " ".join(text.split()), at[:10]) for id, text, at in self._app.desk.known()
+        ]
+        none = "Nothing yet. Ctrl+K on a passage notes that you know it."
+        self._app.pick(Picker("What you know", self._one_known, choices, none=none))
+
+    def _one_known(self, node: int) -> None:
+        def forget() -> None:
+            self._app.desk.forget(node)
+            self._app.reload()
+            self._app.say("Not noted as known any more.")
+
+        def show() -> None:
+            self._app.later(lambda: self._app.desk.show_known(node), self._app.say)
+
+        text = {id: text for id, text, _ in self._app.desk.known()}[node]
+        choices = [
+            Choice(show, "Open", "the passage in its source"),
+            Choice(forget, "Take back", "later searches follow its phrases again"),
+        ]
+        self._app.pick(Picker(text, lambda run: run(), choices, back=self.known))
+
+    # Libraries.
+
+    def library(self) -> None:
+        desk = self._app.desk
+        now = desk.library.id if desk.library else None
+        made = desk.libraries()
+        choices = [Choice(None, "All sources", "chosen now" if now is None else "")]
+        for some in made:
+            about = count(len(some.sources), "source") + (" · chosen now" if some.id == now else "")
+            choices.append(Choice(some, some.name, about))
+        choices.append(Choice("new", "New library …", "a name, and the sources that belong to it"))
+        if made:
+            choices.append(
+                Choice("change", "Change a library …", "its sources, its name, or remove")
+            )
+
+        def done(chosen: Any) -> None:
+            if chosen == "new":
+                self._new_library()
+            elif chosen == "change":
+                again = [Choice(some, some.name) for some in made]
+                self._app.pick(
+                    Picker("Change which library?", self._change, again, back=self.library)
+                )
+            else:
+                self._choose(chosen)
+
+        self._app.pick(Picker("What should be searched?", done, choices))
+
+    def _choose(self, library: libraries.Library | None) -> None:
+        self._app.desk.choose(library)
+        self._app.show_bar()
+        self._app.relist()
+        name = f"only in {library.name}" if library else "in all sources"
+        self._app.say(f"The next questions are searched {name}.")
+
+    def _new_library(self, sources: Sequence[int] = ()) -> None:
+        def named(name: str) -> None:
+            if any(name.casefold() == some.name.casefold() for some in self._app.desk.libraries()):
+                self._app.say(f"There is a library {name} already.")
+                self._new_library(sources)
+            elif sources:
+                self._choose(self._app.desk.put_library(name, sources))
+            else:
+                self._tick(name, (), lambda some: self._choose(some))
+
+        self._app.pick(
+            Picker("A name for the library, such as a course or an exam", free=named, done=named)
+        )
+
+    def _tick(
+        self, name: str, sources: Sequence[int], then: Callable[[libraries.Library], None]
+    ) -> None:
+        def done(groups: list[tuple[int, ...]]) -> None:
+            ticked = [number for numbers in groups for number in numbers]
+            if not ticked:
+                self._app.say("A library needs at least one source: Space ticks one.")
+                self._tick(name, ticked, then)
+                return
+            then(self._app.desk.put_library(name, ticked))
+
+        chosen = set(sources)
+        picker = Picker(f"Sources of {name}", done, ticks=[], none="No source is there yet.")
+
+        def look() -> list[Choice]:
+            cards = self._app.desk.cards()
+            groups = intake.grouped({number: card for number, (card, _) in cards.items()})
+            choices = [
+                Choice(numbers, name, self._about(cards, numbers)) for name, numbers in groups
+            ]
+            picker.ticks[:] = [some.value for some in choices if chosen & set(some.value)]
+            return sorted(choices, key=lambda some: some.value not in picker.ticks)
+
+        self._soon(picker, look)
+
+    def _about(self, cards: Mapping[int, tuple[source.Card, int | None]], numbers: Sequence[int]):
+        """The size of sources that are shown as one, and where they are."""
+        card, _ = cards[numbers[0]]
+        if not far.is_far(numbers[0]):
+            return _size(card) if len(numbers) == 1 else count(len(numbers), "part")
+        passages = sum(cards[number][1] or 0 for number in numbers)
+        return f"{count(passages, 'passage')} on {self._app.settings.library_on}"
+
+    def _change(self, library: libraries.Library) -> None:
+        def put(some: libraries.Library) -> None:
+            self._app.show_bar()
+            self._app.say(f"{some.name} has {count(len(some.sources), 'source')} now.")
+
+        def name(new: str) -> None:
+            self._app.desk.rename_library(library, new)
+            self._app.show_bar()
+            self._app.say(f"It is called {new} now.")
+
+        def drop() -> None:
+            self._app.desk.drop_library(library)
+            self._app.show_bar()
+            self._app.relist()
+            self._app.say(f"The library {library.name} is removed. Its sources stay.")
+
+        def rename() -> None:
+            self._app.pick(Picker("Its new name", name, free=name, start=library.name))
+
+        choices = [
+            Choice(lambda: self._tick(library.name, library.sources, put), "Change its sources"),
+            Choice(rename, "Rename it"),
+            Choice(
+                lambda: self._sure(
+                    f"Remove {library.name}?", "its sources and searches stay", drop
+                ),
+                "Remove it",
+                "its sources and searches stay",
+            ),
+        ]
+        self._app.pick(Picker(library.name, lambda run: run(), choices, back=self.library))
+
+    # Sources.
+
+    def sources(self) -> None:
+        def look() -> list[Choice]:
+            stock = intake.Stock(self._app.settings)
+            choices = [
+                Choice(
+                    "add",
+                    "Add files or a folder …",
+                    "PDF, Office, web pages, books, pictures, code …",
+                ),
+                Choice("update", "Look for changes", "read what is new in the folders you added"),
+            ]
+            for number, folder in stock.shelf.folders.items():
+                card = stock.shelf.cards.get(number)
+                if card is None:
+                    name, about = folder.name.partition(" ")[2], "not read to its end"
+                else:
+                    odd = "".join(f" · {some}" for some in stock.odd(number))
+                    name, about = card.name, f"{_size(card)}{odd}"
+                choices.append(Choice(number, f"{number:>3}  {name}", about))
+            if self._app.settings.library_on:
+                cards = self._app.desk.cards()
+                there = {n: card for n, (card, _) in cards.items() if far.is_far(n)}
+                choices[2:2] = [
+                    Choice(numbers, f"  +  {name}", self._about(cards, numbers))
+                    for name, numbers in intake.grouped(there)
+                ]
+            return choices
+
+        def done(chosen: Any) -> None:
+            if chosen == "add":
+                self.add()
+            elif chosen == "update":
+                self._app.run_job("Looking for changes", ["add"])
+            elif isinstance(chosen, tuple):
+                self._new_library(chosen)
+            else:
+                self._one_source(chosen)
+
+        self._soon(Picker("Your sources", done), look)
+
+    def _one_source(self, number: int) -> None:
+        library = intake.Shelf(self._app.settings.sources)
+        card = library.cards.get(number)
+
+        def remove() -> None:
+            self._app.run_job("Removing", ["remove", str(number)])
+
+        choices = [Choice(remove, "Remove it", "you are asked first, and the file stays")]
+        if card:
+            file = Path(card.file)
+            again = lambda: self._app.run_job(f"Reading {card.name}", ["add", "--again", str(file)])  # noqa: E731
+            choices = [
+                Choice(lambda: self._app.open_file(file), "Open the file", str(file)),
+                Choice(
+                    lambda: self._new_library([number]), "Make a library of it", "add others later"
+                ),
+                Choice(again, "Read it again", "after a change of the reading"),
+                *choices,
+            ]
+        name = card.name if card else f"Source {number}"
+        self._app.pick(Picker(name, lambda run: run(), choices, back=self.sources))
+
+    def add(self) -> None:
+        def look(path: Path) -> None:
+            def to_read() -> str:
+                if path.is_file():
+                    return f"Read {path.name}?"
+                found = files.find(path, without=self._app.settings.home).files
+                pdfs = sum(files.kind_of(file) == "pdf" for file in found)
+                return f"Read {count(len(found), 'file')} in {path}, {pdfs} of them PDF?"
+
+            def ask(question: str) -> None:
+                choices = [
+                    Choice(True, "Yes", "it goes on in the background, and /stop stops it"),
+                    Choice(False, "No"),
+                ]
+
+                def done(yes: bool) -> None:
+                    if yes:
+                        self._app.run_job(f"Reading {path.name}", ["add", str(path)])
+
+                self._app.pick(Picker(question, done, choices, back=self.add))
+
+            self._app.say("Counting the files …")
+            self._app.later(to_read, ask)
+
+        self._app.pick(Picker("Which file or folder? Space opens a folder", look, files=True))
+
+    # The model.
+
+    def model(self, back: Callable[[], None] | None = None) -> None:
+        now = self._app.settings.read_model
+
+        def done(name: str) -> None:
+            provider = name.partition(":")[0]
+
+            def look() -> str:
+                from ..models import auth  # loaded only when used: it adds 0.4 s to the start
+
+                auth.takes_key(provider)  # raises when the provider is not known
+                return auth.model_uses(dataclasses.replace(self._app.settings, read_model=name))
+
+            def then(uses: str) -> None:
+                self._save("read_model", name, back)
+                self._app.say(f"{name} from the next question on: {uses}.")
+                if uses.startswith("nothing found, run `epistegraph login"):
+                    self._provider(provider)
+
+            self._app.later(look, then)
+
+        self._soon(
+            Picker(
+                "Which model? Or type provider:model",
+                done,
+                free=done,
+                back=back,
+                loading="Looking which providers you can use …",
+            ),
+            lambda: _models(self._app.settings, now),
+        )
+
+    # The models behind servers.
+
+    def every_model(self) -> None:
+        settings = self._app.settings
+
+        def look() -> list[Choice]:
+            choices = [
+                Choice(partial(self._job, job, state), job.title, _shown(state))
+                for job, state in zip(jobs.JOBS, manage.look_at_all(settings), strict=True)
+            ]
+            if name := settings.read_model:
+                provider, _, bare = name.partition(":")
+                about = f"{bare} · {provider} · {manage.reading(settings)}"
+            else:
+                about = "no model is chosen"
+            reading = Choice(
+                partial(self.model, self.every_model), "Choose and connect them", about
+            )
+            choices.insert(2, reading)
+            about = f"Docling · this computer · {manage.pdf_reader(settings)}"
+            return [*choices, Choice(self._pdf, "Read PDF files", about)]
+
+        self._soon(
+            Picker(
+                "Models: what each does, and where it runs",
+                lambda run: run(),
+                loading="Trying each one …",
+            ),
+            look,
+        )
+
+    def _pdf(self) -> None:
+        """Offer to install the program that reads PDF files."""
+
+        def put() -> None:
+            self._app.run_job("Installing Docling", ["models", "install", "pdf"])
+
+        lack = install.lacks_docling(self._app.settings)
+        choices = [Choice(put, "Install it", "about 2 GB on this computer")] if lack else []
+        title = f"Read PDF files: Docling · this computer · {lack or 'ready'}"
+        none = "It is installed, and there is nothing to change."
+        back = self.every_model
+        self._app.pick(Picker(title, lambda run: run(), choices, back=back, none=none))
+
+    def _job(self, job: jobs.Job, state: manage.State) -> None:
+        """Show what can be done with the model of a job."""
+        settings = self._app.settings
+        where = job.where(settings)
+        here, box = where == config.HERE, state.container
+        choices = []
+        if box and not box.running:
+            choices.append(
+                Choice(
+                    partial(self._switch, job, manage.start, "Starting it …"),
+                    f"Start it on {state.place}",
+                    f"the container {box.name}",
+                )
+            )
+        if job is jobs.FIGURES and not state.trouble and figures.waiting(settings.figures):
+            choices.append(
+                Choice(
+                    lambda: self._app.run_job("Looking at figures", ["build"]),
+                    "Look at the figures that wait",
+                    "those without a caption in the sources you have",
+                )
+            )
+        about = "it starts when it is needed, and ends with Epistegraph"
+        choices += [
+            Choice(
+                partial(self._here, job, state),
+                "Another model on this computer" if here else "Run it on this computer",
+                about,
+            ),
+            Choice(
+                partial(self._there, job, state),
+                "Run it on another computer",
+                "one that you reach with ssh",
+            ),
+            Choice(
+                partial(self._address, job, state),
+                "Use a server at an address",
+                "one that you started yourself, or a paid service",
+            ),
+        ]
+        if where == config.DIRECT:
+            choices.append(
+                Choice(partial(self._key, job, state), "Its key", "for a service that asks for one")
+            )
+        if not here and where != config.DIRECT and not (box and not box.running):
+            run = partial(self._switch, job, manage.stop, "Stopping it …")
+            question = f"Stop the server on {state.place}? Other programs may use it too."
+            choices.append(
+                Choice(
+                    lambda: self._sure(
+                        question, "you can start it again here", run, self.every_model
+                    ),
+                    f"Stop it on {state.place}",
+                    "gives back the memory there",
+                )
+            )
+        for model in jobs.of_job(job):
+            if model.is_here(settings) and not (here and model.name == state.model):
+                choices.append(
+                    Choice(
+                        partial(self._delete, model),
+                        f"Remove {model.name}",
+                        f"gives back {download.size(model.size)} on this computer",
+                    )
+                )
+        title = f"{job.title}: {job.about}\nNow {_shown(state)}"
+        self._app.pick(Picker(title, lambda run: run(), choices, back=self.every_model))
+
+    def _switch(self, job: jobs.Job, do: Callable[..., str], says: str) -> None:
+        """Start or stop a server on another computer."""
+
+        def then(said: str) -> None:
+            self._app.later(self._app.look_at_servers)
+            self.every_model()
+            self._app.say(said)
+
+        self._app.say(says)
+        self._app.later(lambda: do(self._app.settings, job), then)
+
+    def _use(self, job: jobs.Job, *args: str) -> None:
+        """Try another model or place beside the screen. It is kept when it works."""
+        self._app.run_job(f"{job.title}: another model", ["models", "use", job.name, *args])
+
+    def _here(self, job: jobs.Job, state: manage.State) -> None:
+        settings = self._app.settings
+        first = "" if local.program(settings) else "installs llama.cpp, then "
+        choices = []
+        for model in jobs.of_job(job):
+            if model.is_here(settings):
+                about = f"{first}starts it" if first else "downloaded"
+            else:
+                about = f"{first}downloads {download.size(model.size)}"
+            choices.append(Choice(model.name, model.name, f"{model.about} · {about}"))
+        run = partial(self._use, job, "here")
+        self._app.pick(
+            Picker(
+                "Which model? Or type the path of your own GGUF file",
+                lambda name: run(name),
+                choices,
+                free=lambda path: run(path),
+                back=partial(self._job, job, state),
+            )
+        )
+
+    def _there(self, job: jobs.Job, state: manage.State) -> None:
+        choices = [Choice(host, host, "from your ssh settings") for host in _hosts()]
+        port = urlsplit(job.of(self._app.settings, "url")).port
+        self._app.pick(
+            Picker(
+                f"On which computer? Its server is expected at port {port} there",
+                partial(self._use, job),
+                choices,
+                free=partial(self._use, job),
+                back=partial(self._job, job, state),
+                none="Type user@host or a name from your ssh settings.",
+            )
+        )
+
+    def _address(self, job: jobs.Job, state: manage.State) -> None:
+        def put(text: str) -> None:
+            address, _, model = text.strip().partition(" ")
+            if "://" not in address:
+                raise ValueError("the address must start with http:// or https://")
+            self._use(job, address, *([model.strip()] if model.strip() else []))
+
+        about = "The address of the server, and after a space the name of the model if it has more"
+        self._app.pick(
+            Picker(about, put, free=put, back=partial(self._job, job, state)),
+        )
+
+    def _key(self, job: jobs.Job, state: manage.State) -> None:
+        def put(key: str) -> None:
+            from ..models import auth  # loaded only when used: it adds 0.4 s to the start
+
+            said = manage.keep_key(auth.Kept(self._app.settings.auth), job, key.strip())
+            self._app.reopen()
+            self._app.say(said)
+
+        back = partial(self._job, job, state)
+        title = f"The key for {state.place}, it is not shown"
+        self._app.pick(Picker(title, put, free=put, secret=True, back=back))
+
+    def _delete(self, model: jobs.Model) -> None:
+        def sure() -> None:
+            self._app.say(manage.delete(self._app.settings, model))
+
+        self._sure(f"Remove {model.name}?", "it can be downloaded again", sure, self.every_model)
+
+    # Sign-ins.
+
+    def login(self) -> None:
+        def look() -> list[Choice]:
+            from ..models import auth  # loaded only when used: it adds 0.4 s to the start
+
+            kept = auth.Kept(self._app.settings.auth).read()
+            choices = [
+                Choice(auth.CHATGPT, "ChatGPT", "sign in with your plan, in the browser"),
+                Choice("claude-agent", "Claude", "the sign-in of Claude Code is used"),
+            ]
+            choices += [
+                Choice(some, some, "an API key")
+                for some in (*_LIKELY, *_OTHERS)
+                if _installed(some)
+            ]
+            return [
+                dataclasses.replace(some, detail=f"{some.detail} · kept")
+                if some.value in kept
+                else some
+                for some in choices
+            ]
+
+        self._soon(Picker("Sign in with whom?", self._provider, free=self._provider), look)
+
+    def _provider(self, provider: str) -> None:
+        from ..models import auth
+
+        kept = auth.Kept(self._app.settings.auth)
+        if provider == auth.CHATGPT:
+            shown = "Sign in on the page that opens in your browser."
+
+            def show(url: str) -> None:
+                if not webbrowser.open(url):
+                    self._app.call_from_thread(self._app.say, f"Open this address: {url}")
+
+            def signed(some: Any) -> None:
+                self._app.reopen()
+                allowed = some.plan_usage_granted
+                self._app.say(
+                    "Signed in with ChatGPT."
+                    if allowed
+                    else "Signed in, but without the use of your plan. /login again allows it."
+                )
+
+            self._app.say(shown)
+            self._app.later(lambda: auth.chatgpt(kept, show=show), signed)
+        elif provider in auth.OWN:
+            self._app.say(f"Run `{auth.OWN[provider]}` in another terminal. Its sign-in is used.")
+        elif auth.takes_key(provider):
+
+            def put(key: str) -> None:
+                if not auth.is_key(key.strip()):
+                    self._app.say("That is not a key, and nothing was kept.")
+                    return
+                kept.put(provider, {"api_key": key.strip()})
+                self._app.reopen()
+                self._app.say(f"The key for {provider} is kept.")
+
+            title = f"The API key for {provider}, it is not shown"
+            self._app.pick(Picker(title, put, free=put, secret=True))
+        else:
+            self._app.say(f"No key can be kept for {provider}.")
+
+    def logout(self) -> None:
+        from ..models import auth
+
+        kept = auth.Kept(self._app.settings.auth)
+
+        def drop(provider: str) -> None:
+            def sure() -> None:
+                kept.drop(provider)
+                self._app.reopen()
+                self._app.say(f"What was kept for {provider} is removed.")
+
+            self._sure(f"Remove what is kept for {provider}?", "you can sign in again", sure)
+
+        choices = [
+            Choice(name, name, "a key" if "api_key" in entry else "a sign-in")
+            for name, entry in kept.read().items()
+            if "api_key" in entry or "refresh_token" in entry
+        ]
+        self._app.pick(Picker("Remove which one?", drop, choices, none="Nothing is kept."))
+
+    # Settings and status.
+
+    def settings(self) -> None:
+        opens = {None: self.every_model, "theme": lambda: self.theme(self.settings)}
+        origins = config.origins()
+        choices = []
+        for name in _ABOUT:
+            value = getattr(self._app.settings, name)
+            origin = "" if value is None else f" ({origins[name]})"
+            shown = "not set" if value is None else str(value)
+            choices.append(Choice(name, f"{name:<12} {shown}{origin}", _ABOUT[name]))
+        about = "what each does, where it runs and whether it works"
+        choices.append(Choice(None, "models", about))
+        look = f"{'theme':<12} {self._app.settings.theme}"
+        choices.append(Choice("theme", look, "the colours of the screen"))
+        self._app.pick(
+            Picker(
+                "Settings",
+                lambda name: opens[name]() if name in opens else self._setting(name),
+                choices,
+            )
+        )
+
+    def theme(self, back: Callable[[], None] | None = None) -> None:
+        """Choose the look. The one that the person comes past is shown at once."""
+        now = self._app.settings.theme
+
+        def take(name: str) -> None:
+            config.keep("theme", name)
+            self._app.settings = config.read()
+            self._app.dress(self._app.settings.theme)
+            said = "The screen follows the terminal now." if name == looks.AUTO else ""
+            variable = config.variable_of("theme")
+            if config.origins()["theme"] == variable:
+                said = f"Kept, but the environment variable {variable} wins as long as it is set."
+            self._app.say(said or f"The theme is {name} now.")
+
+        choices = [
+            Choice(looks.AUTO, "auto", "night or paper, as your terminal is dark or light"),
+            *(
+                Choice(
+                    some.name, some.name, _LOOKS.get(some.name, "dark" if some.dark else "light")
+                )
+                for some in looks.THEMES.values()
+            ),
+        ]
+        choices.sort(key=lambda some: some.value != now)  # the one that is on comes first
+        self._app.pick(
+            Picker(
+                "Theme", take, choices, seen=lambda name: self._app.dress(name or now), back=back
+            )
+        )
+
+    def _setting(self, name: str) -> None:
+        if name == "read_model":
+            self.model(self.settings)
+            return
+        now = getattr(self._app.settings, name)
+        picker = Picker(
+            f"{name}: {_ABOUT[name]}",
+            lambda value: self._save(name, value, self.settings),
+            free=lambda text: self._save(name, text, self.settings),
+            start="" if now is None else str(now),
+            back=self.settings,
+        )
+        choices = [] if now is None else [Choice(str(now), str(now), "as it is now")]
+        if config.origins()[name] != "default":
+            choices.append(Choice(None, "Go back to the default", "remove it from the settings"))
+        picker.choices = choices
+        self._app.pick(picker)
+
+    def _save(self, name: str, value: str | None, back: Callable[[], None] | None) -> None:
+        if value is None:
+            config.drop(name)
+        else:
+            config.keep(name, value)
+        self._app.reopen()
+        said = f"{name} is {getattr(self._app.settings, name) or 'not set'} now."
+        variable = config.variable_of(name)
+        if config.origins()[name] == variable:
+            said = f"Kept, but the environment variable {variable} wins as long as it is set."
+        if back:
+            back()
+        self._app.say(said)
+
+    def status(self) -> None:
+        from ..models import auth  # loaded only when used: it adds 0.4 s to the start
+
+        app = self._app
+
+        def look() -> list[Choice]:
+            settings = app.settings
+            choices = []
+            app.look_at_servers()
+            for job, state in zip(jobs.JOBS, manage.look_at_all(settings), strict=True):
+                choices.append(Choice(partial(self._job, job, state), job.title, _shown(state)))
+            try:
+                model = settings.read_model
+                about = f"{model}: {auth.model_uses(settings)}" if model else "none is chosen"
+            except Exception as error:
+                about = why_failed(error)
+            choices.append(Choice(self.model, "Model", about))
+            known = source.known(settings.map) if settings.map.is_file() else {}
+            passages = sum(number for _, number in known.values())
+            about = f"{count(len(known), 'source')} with {count(passages, 'passage')}"
+            if settings.library_on:
+                about += f", and the library on {settings.library_on}"
+            choices.append(Choice(self.sources, "Sources", about))
+            library = app.desk.library
+            about = f"{library.name}, {count(len(library.sources), 'source')}" if library else "all"
+            choices.append(Choice(self.library, "Searched", about))
+            if settings.has_library:
+                choices.append(
+                    Choice(
+                        self.searches, "Searches", f"{len(app.desk.kept()):,} in what is searched"
+                    )
+                )
+                choices.append(Choice(self.known, "Known", f"{len(app.desk.known()):,} passages"))
+            return choices
+
+        choices = []
+        if app.search and app.search.steps:
+            about = f"{count(app.search.calls, 'call')} to the model"
+            choices.append(Choice(self._last_steps, "This search", about))
+        if app.job:
+            choices.append(Choice(self._last_job, app.job.title, app.job.state()))
+
+        self._soon(
+            Picker("Status", lambda run: run(), loading="Asking the servers …"),
+            lambda: [*choices, *look()],
+        )
+
+    def _last_steps(self) -> None:
+        choices = [
+            Choice(
+                None,
+                step.text,
+                f"{(step.ended or time.monotonic()) - step.began:.1f} s  {step.found}",
+            )
+            for step in self._app.search.steps
+        ]
+        self._app.pick(
+            Picker("What this search did", lambda _: self.status(), choices, back=self.status)
+        )
+
+    def _last_job(self) -> None:
+        choices = [Choice(None, line) for line in self._app.job.lines]
+        title = f"{self._app.job.title}: {self._app.job.state()}"
+        self._app.pick(
+            Picker(title, lambda _: self.status(), choices, back=self.status, none="No lines yet.")
+        )
+
+    def stop(self) -> None:
+        self._app.action_stop_all()
+
+    def help(self) -> None:
+        keys = [
+            ("/", "every command; the closest one is on top"),
+            ("Tab", "take the chosen command into the composer"),
+            ("Space", "tick a source, or open a folder"),
+            ("Up, Down", "move in a list, or go from the composer to the passages"),
+            ("Ctrl+P", "turn between the path, in reading order, and the graph"),
+            ("Right, Left", "in the graph: open and close a passage"),
+            ("Right on a phrase", "look for the passage that gives it"),
+            ("Enter", "open the source of a passage at its place"),
+            ("Ctrl+R", "write your own reasoning about the chosen passage or the question"),
+            ("/compute", "compute an integral, an equation and more with SymPy"),
+            ("Typing on a passage", "ask about that passage"),
+            ("Ctrl+K", "note that you know a passage, or take it back"),
+            ("Ctrl+N", "start a new search"),
+            ("Ctrl+O", "your earlier searches"),
+            ("Escape", "go back, or stop the search"),
+            ("Ctrl+Q", "leave"),
+        ]
+        choices = [Choice(None, key, about) for key, about in keys]
+        self._app.pick(Picker("Keys", lambda _: None, choices))
+
+
+def _shown(state: manage.State) -> str:
+    return f"{state.model} · {state.place} · {state.line}"
+
+
+def _size(card: source.Card) -> str:
+    return count(card.pages, source.unit(card.kind))
+
+
+def _installed(provider: str) -> bool:
+    from ..models import auth
+
+    try:
+        return auth.takes_key(provider)
+    except Exception:
+        return False
+
+
+def _hosts() -> list[str]:
+    """The names in the ssh settings of the person, without patterns."""
+    try:
+        text = Path("~/.ssh/config").expanduser().read_text(encoding="utf-8")
+    except (OSError, ValueError):
+        return []
+    names = " ".join(re.findall(r"(?im)^\s*host\s+(.+)$", text)).split()
+    return [name for name in dict.fromkeys(names) if not re.search(r"[*?!]", name)]
+
+
+def _models(settings: config.Settings, now: str | None) -> list[Choice]:
+    """The models of the providers that can be used, and after them those that need a sign-in."""
+    from typing import get_args
+
+    from pydantic_ai.models import KnownModelName
+
+    from ..models import auth  # loaded only when used: it adds 0.4 s to the start
+
+    known: dict[str, list[str]] = {}
+    for name in get_args(getattr(KnownModelName, "__value__", KnownModelName)):
+        provider, _, bare = name.partition(":")
+        known.setdefault(provider, []).append(bare)
+    # These two run the models of another provider, and Pydantic AI lists no names for them.
+    known["claude-agent"] = known.get("anthropic", [])
+    known[auth.CHATGPT] = known.get("openai", [])
+    says = {
+        "sign-in": "with your sign-in",
+        "own": "with what is on this computer",
+        "key": "with your key",
+        None: "needs /login",
+    }
+    ready, others = [], []
+    for provider in ("claude-agent", auth.CHATGPT, *_LIKELY, *_OTHERS):
+        try:
+            where = auth.found(provider, auth.Kept(settings.auth))
+        except Exception:
+            continue  # its package is not installed
+        if where is None and provider not in (*_LIKELY, auth.CHATGPT):
+            continue
+        rows = [
+            Choice(f"{provider}:{bare}", f"{provider}:{bare}", says[where])
+            for bare in sorted(known.get(provider, []), reverse=True)
+        ]
+        (ready if where else others).extend(rows)
+    first = [Choice(now, now, "chosen now")] if now else []
+    return first + [some for some in ready + others if some.value != now]
