@@ -77,7 +77,7 @@ class Desk:
                     search.thread = trail.thread(store, search.parent)
             else:
                 worker.read(search)
-            search.figures = self._figures(search, map.query_prefix)
+            search.figures = self._figures(search, map)
             search.tell(f"figures: {len(search.figures)}")
             try:
                 worker.run(search)
@@ -109,7 +109,7 @@ class Desk:
     def load(self, number: int) -> Search:
         with self._open() as (map, store):
             search = trail.load(store, map, self._person, number)
-            search.figures = figures.get(self._settings.figures, trail.figures_of(store, number))
+            search.figures = map.get_figures(trail.figures_of(store, number))
             return search
 
     def translate(self, words: str, passage: str, wait: Callable[[], None]) -> Computation:
@@ -206,7 +206,7 @@ class Desk:
             servers.attempt(jobs.RERANK, server)
 
         def find() -> None:
-            dim = self._embed(["a"]).shape[1]
+            dim = self._embed(["a"], patient=False).shape[1]
             about = self._settings.map.with_suffix(".par.json")
             if about.is_file() and json.loads(about.read_text(encoding="utf-8"))["dim"] != dim:
                 raise ValueError("this is not the model that your library was embedded with")
@@ -230,9 +230,9 @@ class Desk:
                 raise ValueError(
                     "it is in the library of another computer, which is not set any more"
                 )
-            link.browse(self._far.address(place))
-            return f"Opened {title}."
-        at = link.position(place, self._settings.sources)
+            at = self._far.position(place, self._settings.fetched)
+        else:
+            at = link.position(place, self._settings.sources)
         if link.show(at):
             return f"Opened {title}."
         return f"Opened the file at its start, go to {at}."
@@ -244,7 +244,10 @@ class Desk:
             raise ValueError("no source is read yet")
         # Opened each time: SQLite wants a connection to stay in its thread.
         here = Map(file) if file.is_file() else None
-        with Joined(here, self._far) as map, Store(self._settings.state, file.stem) as store:
+        with (
+            Joined(here, self._far, self._settings.figures) as map,
+            Store(self._settings.state, file.stem) as store,
+        ):
             yield map, store
 
     def cards(self) -> dict[int, tuple[source.Card, int | None]]:
@@ -261,16 +264,25 @@ class Desk:
                 pass
         return found
 
-    def _embed(self, texts: list[str], prefix: str = "") -> NDArray[numpy.float32]:
+    @property
+    def there(self) -> Far | None:
+        """The library on another computer."""
+        return self._far
+
+    def _embed(
+        self, texts: list[str], prefix: str = "", patient: bool = True
+    ) -> NDArray[numpy.float32]:
         with self._one_at_a_time:
             some = self._finder()
-        return embedding.many(texts, url=some.url, model=some.model, prefix=prefix, key=some.key)
+        return embedding.many(
+            texts, url=some.url, model=some.model, prefix=prefix, key=some.key, patient=patient
+        )
 
-    def _figures(self, search: Search, prefix: str) -> list[figures.Figure]:
+    def _figures(self, search: Search, map: Joined) -> list[figures.Figure]:
         """The figures that fit the question, none when that cannot be told."""
         texts = [text for text in (search.full or search.question, search.other) if text]
-        vectors = self._embed(texts, prefix)
-        some = figures.near(self._settings.figures, vectors, _CANDIDATES // 2, search.sources)
+        vectors = self._embed(texts, map.query_prefix)
+        some = map.near_figures(vectors, _CANDIDATES // 2, search.sources)
         try:
             with self._one_at_a_time:
                 server = self._reranker()
@@ -386,7 +398,7 @@ def at_desk(settings: config.Settings, person: str) -> Iterator[Desk]:
         jobs.reach(settings, jobs.SEARCH) as finder,
         jobs.reach(settings, jobs.RERANK) as reranker,
     ):
-        there = Far(settings.library_on, settings.embed_model) if settings.library_on else None
+        there = far.of(settings)
         try:
             yield Desk(settings, person, finder, reranker, reading.reader(settings), there)
         finally:

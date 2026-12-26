@@ -9,14 +9,17 @@ from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from difflib import SequenceMatcher
+from typing import TYPE_CHECKING
 
 from ..sources import libraries, mend
-from ..sources.far import Joined
 from ..sources.passage import Place
 from ..sources.source import PAGES, PARAS
 from ..store import Store
 from .backward import Beside, Link, Need, Node, Reasoning, Search
 from .compute import Answer, Computation
+
+if TYPE_CHECKING:
+    from ..sources.far import Joined
 
 
 @dataclass(frozen=True, slots=True)
@@ -138,7 +141,7 @@ def _is_shared(store: Store, number: int) -> bool:
     )
 
 
-def load(store: Store, map: Joined, person: str, number: int) -> Search:
+def load(store: Store, map: "Joined", person: str, number: int) -> Search:
     """Return a kept search with its graph. Raises ValueError when there is none."""
     row = store.db.execute(
         "SELECT question, parent, under, full, other FROM search"
@@ -168,7 +171,7 @@ def load(store: Store, map: Joined, person: str, number: int) -> Search:
     return search
 
 
-def is_known(store: Store, map: Joined, person: str, place: Place) -> bool:
+def is_known(store: Store, map: "Joined", person: str, place: Place) -> bool:
     """Say whether the person knows a passage, as it stands in the source now."""
     row = store.db.execute(
         "SELECT text FROM node JOIN known_node ON known_node.node = node.id"
@@ -179,7 +182,7 @@ def is_known(store: Store, map: Joined, person: str, place: Place) -> bool:
     return row is not None and passage is not None and passage.text == row[0]
 
 
-def _fill(store: Store, map: Joined, person: str, search: Search) -> None:
+def _fill(store: Store, map: "Joined", person: str, search: Search) -> None:
     """Read the passages of a kept search into it, from the question on.
 
     Passages from other sources than those of the search are left out.
@@ -231,7 +234,7 @@ def _fill(store: Store, map: Joined, person: str, search: Search) -> None:
     _check(map, search.nodes[1:])
 
 
-def _check(map: Joined, nodes: Sequence[Node]) -> None:
+def _check(map: "Joined", nodes: Sequence[Node]) -> None:
     """Mark each passage that does not stand at its place any more."""
     found = map.passages([node.place for node in nodes if node.place])
     for node in nodes:
@@ -418,7 +421,7 @@ def kept(store: Store, person: str, library: int | None = None) -> list[Kept]:
     return found
 
 
-def left(store: Store, map: Joined, person: str, library: int | None = None) -> list[Open]:
+def left(store: Store, map: "Joined", person: str, library: int | None = None) -> list[Open]:
     """Return what is left to do in the searches of a person, the newest search first.
 
     A phrase that several searches have is named once. Phrases of known passages are left out.

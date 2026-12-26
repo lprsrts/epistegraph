@@ -5,8 +5,11 @@ import shutil
 import signal
 import subprocess
 import sys
+import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Any
+from typing import IO, Any
 
 MAC, WINDOWS = sys.platform == "darwin", sys.platform == "win32"
 
@@ -33,6 +36,69 @@ def interrupt(process: subprocess.Popen) -> None:
             os.killpg(process.pid, signal.SIGINT)
     except (ProcessLookupError, PermissionError):
         pass
+
+
+class Taken(RuntimeError):
+    """Another program holds the lock."""
+
+
+@contextmanager
+def alone(file: Path) -> Iterator[None]:
+    """Hold a lock while the block runs. It ends with the program too. Raises `Taken`."""
+    file.parent.mkdir(parents=True, exist_ok=True)
+    with open(file, "a+b") as held:
+        for left in range(5, -1, -1):  # `is_taken` holds it for a moment too
+            if _lock(held):
+                break
+            if not left:
+                raise Taken("the sources are being changed by another Epistegraph")
+            time.sleep(0.05)
+        yield
+
+
+def _lock(file: IO[bytes]) -> bool:
+    try:
+        if WINDOWS:
+            import msvcrt
+
+            file.seek(0)
+            msvcrt.locking(file.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return True
+    except OSError:
+        return False
+
+
+def is_taken(file: Path) -> bool:
+    """Whether a program holds the lock."""
+    if not file.is_file():
+        return False
+    try:
+        with alone(file):
+            return False
+    except Taken:
+        return True
+
+
+def graphics_are_full() -> bool:
+    """Whether the graphics card has too little free memory to read PDF files with it.
+
+    Often a model server fills it. Then the processor does the work.
+    """
+    ask = ["nvidia-smi", "--query-gpu=memory.free", "--format=csv,noheader,nounits"]
+    try:
+        done = subprocess.run(ask, capture_output=True, text=True, timeout=10, check=True)
+        return max(map(int, done.stdout.split())) < 4000  # MB
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return False
+
+
+def graphics_are_out_of_reach() -> bool:
+    """Whether there is a driver of NVIDIA, but no way to its card, as in a container."""
+    return Path("/proc/driver/nvidia").exists() and shutil.which("nvidia-smi") is None
 
 
 def listen() -> None:
@@ -95,8 +161,11 @@ def _browser_of_windows() -> Path | None:
     return path if path and path.is_file() else None
 
 
-def cell() -> tuple[int, int]:
-    """The width and the height of a sign in the terminal, in pixels."""
+def cell(asked: tuple[int, int] | None = None) -> tuple[int, int]:
+    """The width and the height of a sign in the terminal, in pixels.
+
+    `asked` is what the terminal itself has said, for a connection that does not pass the size on.
+    """
     try:
         import fcntl  # not on Windows
         import struct
@@ -108,4 +177,4 @@ def cell() -> tuple[int, int]:
             return wide // columns, high // rows
     except (ImportError, OSError, ZeroDivisionError):
         pass
-    return 16, 34
+    return asked or (16, 34)

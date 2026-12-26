@@ -12,8 +12,9 @@ from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 
 from .. import config
-from ..models import download, install, jobs, local, manage
+from ..models import download, install, jobs, manage, setup
 from ..sources import far, figures, files, intake, libraries, source
+from ..sources.passage import Place
 from ..wording import count, why_failed
 from . import looks
 from .picker import Choice, Picker
@@ -25,6 +26,7 @@ _ABOUT = {
     "home": "the folder with your sources, searches and everything made from them",
     "read_model": "the model that selects and connects the passages",
     "library_on": "another computer that holds a further library, by its name for ssh",
+    "add_to": "where new files are read and kept: here, or there on that computer",
     "reader": "the Python with Docling, which reads PDF files",
 }
 _LOOKS = {"night": "dark, in the colours of the owl", "paper": "light, the same by day"}
@@ -54,12 +56,13 @@ class Commands:
             ),
             Command(
                 "compute",
-                "integrals, equations and more, in words, LaTeX or as an expression",
+                "integrals, equations and more, in words or LaTeX",
                 app.start_sum,
             ),
             Command("path", "show the passages in reading order", lambda: app.show_as(True)),
             Command("graph", "show what each passage rests on", lambda: app.show_as(False)),
             Command("model", "choose the model that selects the passages", self.model),
+            Command("setup", "put what is needed on this computer", self.setup),
             Command("models", "see and change every model, and where it runs", self.every_model),
             Command("sources", "see, open, add or remove books and files", self.sources),
             Command("add", "read files or a folder", self.add),
@@ -147,6 +150,7 @@ class Commands:
             self._app.say("Not noted as known any more.")
 
         def show() -> None:
+            self._app.say("Opening it …")
             self._app.later(lambda: self._app.desk.show_known(node), self._app.say)
 
         text = {id: text for id, text, _ in self._app.desk.known()}[node]
@@ -280,9 +284,9 @@ class Commands:
                 Choice(
                     "add",
                     "Add files or a folder …",
-                    "PDF, Office, web pages, books, pictures, code …",
+                    "PDF, Office, web, code …",
                 ),
-                Choice("update", "Look for changes", "read what is new in the folders you added"),
+                Choice("update", "Look for changes", "in the folders you added"),
             ]
             for number, folder in stock.shelf.folders.items():
                 card = stock.shelf.cards.get(number)
@@ -307,11 +311,44 @@ class Commands:
             elif chosen == "update":
                 self._app.run_job("Looking for changes", ["add"])
             elif isinstance(chosen, tuple):
-                self._new_library(chosen)
+                self._far_source(chosen)
             else:
                 self._one_source(chosen)
 
         self._soon(Picker("Your sources", done), look)
+
+    def _far_source(self, numbers: tuple[int, ...]) -> None:
+        """What can be done with a source, or a whole wiki, on the other computer."""
+        there, host = self._app.desk.there, self._app.settings.library_on
+
+        card, _ = there.cards()[numbers[0]]  # they were asked for to show the list
+        alone = len(numbers) == 1
+        title = card.name if alone else card.title or card.name
+
+        def show() -> None:
+            place = Place(numbers[0] * source.PAGES + 1, "", 0)
+            self._app.say(f"Opening {card.name} …")
+            self._app.later(lambda: self._app.desk.show(place, card.name), self._app.say)
+
+        def again() -> None:
+            self._app.run_job(f"Reading {card.name}", ["add", "--again", "--there", card.file])
+
+        def remove() -> None:
+            self._app.run_job("Removing", ["remove", str(numbers[0]) if alone else title])
+
+        choices = []
+        mine = there.is_mine(numbers[0])
+        if alone and not card.site:
+            about = card.file if mine else f"it is fetched from {host}"
+            choices.append(Choice(show, "Open the file", about))
+        choices.append(
+            Choice(lambda: self._new_library(numbers), "Make a library of it", "add others later")
+        )
+        if alone and mine and Path(card.file).is_file():
+            choices.append(Choice(again, "Read it again", "after a change of the reading"))
+        about = f"you are asked first, and only what is on {host} goes away"
+        choices.append(Choice(remove, "Remove it", about))
+        self._app.pick(Picker(title, lambda run: run(), choices, back=self.sources))
 
     def _one_source(self, number: int) -> None:
         library = intake.Shelf(self._app.settings.sources)
@@ -342,17 +379,26 @@ class Commands:
                     return f"Read {path.name}?"
                 found = files.find(path, without=self._app.settings.home).files
                 pdfs = sum(files.kind_of(file) == "pdf" for file in found)
-                return f"Read {count(len(found), 'file')} in {path}, {pdfs} of them PDF?"
+                some = f", {pdfs:,} of them PDF" if pdfs else ""
+                return f"Read {count(len(found), 'file')} in {path.name or path}{some}?"
 
             def ask(question: str) -> None:
-                choices = [
-                    Choice(True, "Yes", "it goes on in the background, and /stop stops it"),
-                    Choice(False, "No"),
-                ]
+                host = self._app.settings.library_on
+                goes_on = "it goes on in the background, and /stop stops it"
+                choices = [Choice([], "Yes", goes_on), Choice(None, "No")]
+                if host:
+                    sent = "the files are sent, and it goes on also when this computer sleeps"
+                    places = [
+                        Choice(["--there"], f"Yes, on {host}", sent),
+                        Choice(["--here"], "Yes, on this computer", goes_on),
+                    ]
+                    if self._app.settings.add_to == config.HERE:
+                        places.reverse()
+                    choices[:1] = places
 
-                def done(yes: bool) -> None:
-                    if yes:
-                        self._app.run_job(f"Reading {path.name}", ["add", str(path)])
+                def done(where: list[str] | None) -> None:
+                    if where is not None:
+                        self._app.run_job(f"Reading {path.name}", ["add", *where, str(path)])
 
                 self._app.pick(Picker(question, done, choices, back=self.add))
 
@@ -360,6 +406,49 @@ class Commands:
             self._app.later(to_read, ask)
 
         self._app.pick(Picker("Which file or folder? Space opens a folder", look, files=True))
+
+    # The first start.
+
+    def setup(self) -> None:
+        """Offer to get what is missing on this computer."""
+        settings = self._app.settings
+
+        def run(*args: str) -> None:
+            self._app.run_job("Setting up", ["models", "setup", *args, "--yes"])
+            if not settings.read_model:  # the person can choose it in the meantime
+                self.model()
+
+        def look() -> list[Choice]:
+            lacks, no_docling = setup.lacks(settings), install.lacks_docling(settings)
+            choices = []
+            if no_docling:
+                about = f"downloads {setup.size(settings, lacks, docling=True)}"
+                choices.append(Choice(run, "PDF, Office, text and code", about))
+            if lacks:
+                title = "Only text and code" if no_docling else "Set it up"
+                about = f"downloads {setup.size(settings, lacks)}"
+                choices.append(Choice(partial(run, "--without-pdf"), title, about))
+                about = "you say where"
+                choices.append(Choice(self.every_model, "My models run elsewhere", about))
+            elif setup.is_unfinished(settings):
+                about = "what you added gets its vectors"
+                finish = partial(run, "--without-pdf")
+                choices.insert(0, Choice(finish, "Finish what you added", about))
+            if choices:
+                choices.append(Choice(lambda: None, "Not now", "/setup asks again"))
+            return choices
+
+        self._soon(
+            Picker(
+                "Set up this computer: what do you want to read?",
+                lambda run: run(),
+                none="Everything is set up. /models shows where each model runs.",
+            ),
+            look,
+        )
+        self._app.say(
+            "Small models on this computer find the passages. Docling reads PDF and Office files."
+        )
 
     # The model.
 
@@ -381,6 +470,7 @@ class Commands:
                 if uses.startswith("nothing found, run `epistegraph login"):
                     self._provider(provider)
 
+            self._app.say(f"Looking whether {name} can be used …")
             self._app.later(look, then)
 
         self._soon(
@@ -406,14 +496,14 @@ class Commands:
             ]
             if name := settings.read_model:
                 provider, _, bare = name.partition(":")
-                about = f"{bare} · {provider} · {manage.reading(settings)}"
+                about = f"{manage.reading(settings)} · {bare} · {provider}"
             else:
                 about = "no model is chosen"
             reading = Choice(
                 partial(self.model, self.every_model), "Choose and connect them", about
             )
             choices.insert(2, reading)
-            about = f"Docling · this computer · {manage.pdf_reader(settings)}"
+            about = f"{manage.pdf_reader(settings)} · Docling · this computer"
             return [*choices, Choice(self._pdf, "Read PDF files", about)]
 
         self._soon(
@@ -432,7 +522,11 @@ class Commands:
             self._app.run_job("Installing Docling", ["models", "install", "pdf"])
 
         lack = install.lacks_docling(self._app.settings)
-        choices = [Choice(put, "Install it", "about 2 GB on this computer")] if lack else []
+        choices = (
+            [Choice(put, "Install it", f"{install.docling_size()} on this computer")]
+            if lack
+            else []
+        )
         title = f"Read PDF files: Docling · this computer · {lack or 'ready'}"
         none = "It is installed, and there is nothing to change."
         back = self.every_model
@@ -523,14 +617,11 @@ class Commands:
 
     def _here(self, job: jobs.Job, state: manage.State) -> None:
         settings = self._app.settings
-        first = "" if local.program(settings) else "installs llama.cpp, then "
         choices = []
         for model in jobs.of_job(job):
-            if model.is_here(settings):
-                about = f"{first}starts it" if first else "downloaded"
-            else:
-                about = f"{first}downloads {download.size(model.size)}"
-            choices.append(Choice(model.name, model.name, f"{model.about} · {about}"))
+            here = model.is_here(settings)
+            about = "downloaded" if here else f"downloads {download.size(model.size)}"
+            choices.append(Choice(model.name, model.name, f"{about} · {model.about}"))
         run = partial(self._use, job, "here")
         self._app.pick(
             Picker(
@@ -678,9 +769,10 @@ class Commands:
         choices = []
         for name in _ABOUT:
             value = getattr(self._app.settings, name)
-            origin = "" if value is None else f" ({origins[name]})"
-            shown = "not set" if value is None else str(value)
-            choices.append(Choice(name, f"{name:<12} {shown}{origin}", _ABOUT[name]))
+            variable = config.variable_of(name)
+            wins = f", set by {variable}" if origins[name] == variable else ""
+            shown = "not set" if value is None else str(value).replace(str(Path.home()), "~", 1)
+            choices.append(Choice(name, f"{name:<12} {shown}", f"{_ABOUT[name]}{wins}"))
         about = "what each does, where it runs and whether it works"
         choices.append(Choice(None, "models", about))
         look = f"{'theme':<12} {self._app.settings.theme}"
@@ -736,6 +828,10 @@ class Commands:
             back=self.settings,
         )
         choices = [] if now is None else [Choice(str(now), str(now), "as it is now")]
+        if name == "add_to":
+            host = self._app.settings.library_on or "the computer of library_on"
+            about = {config.HERE: "on this computer", config.THERE: f"on {host}"}
+            choices = [Choice(value, value, text) for value, text in about.items()]
         if config.origins()[name] != "default":
             choices.append(Choice(None, "Go back to the default", "remove it from the settings"))
         picker.choices = choices
@@ -777,6 +873,11 @@ class Commands:
             about = f"{count(len(known), 'source')} with {count(passages, 'passage')}"
             if settings.library_on:
                 about += f", and the library on {settings.library_on}"
+                try:
+                    if doing := app.desk.there.doing():
+                        about += f", which is reading: {doing}"
+                except far.Away as error:
+                    about += f": {error}"
             choices.append(Choice(self.sources, "Sources", about))
             library = app.desk.library
             about = f"{library.name}, {count(len(library.sources), 'source')}" if library else "all"
@@ -830,13 +931,13 @@ class Commands:
             ("/", "every command; the closest one is on top"),
             ("Tab", "take the chosen command into the composer"),
             ("Space", "tick a source, or open a folder"),
-            ("Up, Down", "move in a list, or go from the composer to the passages"),
-            ("Ctrl+P", "turn between the path, in reading order, and the graph"),
+            ("Up, Down", "move in a list, or go up to the passages"),
+            ("Ctrl+P", "switch between reading order and graph"),
             ("Right, Left", "in the graph: open and close a passage"),
             ("Right on a phrase", "look for the passage that gives it"),
             ("Enter", "open the source of a passage at its place"),
-            ("Ctrl+R", "write your own reasoning about the chosen passage or the question"),
-            ("/compute", "compute an integral, an equation and more with SymPy"),
+            ("Ctrl+R", "write your own reasoning about the passage or question"),
+            ("/compute", "compute an integral, an equation and more"),
             ("Typing on a passage", "ask about that passage"),
             ("Ctrl+K", "note that you know a passage, or take it back"),
             ("Ctrl+N", "start a new search"),
@@ -849,7 +950,7 @@ class Commands:
 
 
 def _shown(state: manage.State) -> str:
-    return f"{state.model} · {state.place} · {state.line}"
+    return f"{state.line} · {state.model} · {state.place}"  # what matters most is first
 
 
 def _size(card: source.Card) -> str:

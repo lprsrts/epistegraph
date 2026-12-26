@@ -198,6 +198,7 @@ def many(
     prefix: str = "",
     dim: int | None = None,
     key: str | None = None,
+    patient: bool = True,
 ) -> NDArray[numpy.float32]:
     """Return the vectors of several texts, from one call of the server.
 
@@ -205,8 +206,8 @@ def many(
     goes in front of each text, and `key` is that of a server that asks for one. No texts: the
     server is not called, and the result has no rows.
 
-    A failed try, or an answer that cannot be read, is repeated as in `embed`. These are not
-    repeated:
+    A failed try, or an answer that cannot be read, is repeated as in `embed`, unless `patient` is
+    False: whoever only looks whether a server is there must not wait. These are not repeated:
 
     - `Refused`: the server does not take the input (HTTP status 400, or 500 for a text that is too
       long).
@@ -217,7 +218,7 @@ def many(
         return numpy.zeros((0, dim or 0), dtype=numpy.float32)
     body = json.dumps({"model": model, "input": [prefix + text for text in texts]}).encode()
     request = urllib.request.Request(url, data=body, headers=_headers(key), method="POST")
-    entries = _ask_many_with_retries(request)
+    entries = _ask_many_with_retries(request) if patient else _ask_many(request)
     if len(entries) != len(texts):
         raise RuntimeError(f"the server returned {len(entries)} embeddings, expected {len(texts)}")
     by_index = {entry["index"]: entry["embedding"] for entry in entries}

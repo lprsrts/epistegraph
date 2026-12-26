@@ -57,9 +57,16 @@ _BUILDS = {
 
 
 def llama(settings: config.Settings, say: Callable[[str], None]) -> None:
-    """Put llama.cpp into the home folder, unless it is on this computer. Raises RuntimeError."""
-    if local.program(settings):
-        return
+    """Put llama.cpp into the home folder, unless it is on this computer. Raises RuntimeError.
+
+    It is started once, so that a missing library is known before a model is downloaded.
+    """
+    if not local.program(settings):
+        _llama(settings, say)
+    local.check(settings)
+
+
+def _llama(settings: config.Settings, say: Callable[[str], None]) -> None:
     kind = sys.platform, platform.machine().lower()
     if kind not in _BUILDS:
         raise RuntimeError(
@@ -87,6 +94,27 @@ def llama(settings: config.Settings, say: Callable[[str], None]) -> None:
     say("llama.cpp is installed")
 
 
+def _torch() -> str:
+    """The version of PyTorch to install, as uv names it. On a Mac there is only one.
+
+    With "auto" it fits the graphics card. The one for the processor is far smaller.
+    """
+    if system.graphics_are_full() or system.graphics_are_out_of_reach():
+        return "cpu"
+    return "auto"
+
+
+def docling_gb() -> int:
+    """About how many GB Docling takes with the part for PDF files."""
+    if system.MAC:
+        return 2
+    return 8 if _torch() == "auto" and shutil.which("nvidia-smi") else 3
+
+
+def docling_size() -> str:
+    return f"about {docling_gb()} GB"
+
+
 def docling(
     settings: config.Settings, say: Callable[[str], None], *, only_documents: bool = False
 ) -> None:
@@ -109,9 +137,9 @@ def docling(
     if not system.MAC:  # macOS reads scans itself
         packages.append("onnxruntime")
         scans.append("rapidocr")
-    say("installing Docling, about 1 GB")
+    say(f"installing Docling, {docling_size()} with its models")
     _install(venv, python, packages)
-    say("getting its models, about 1 GB")
+    say("getting its models")
     tools = python.with_name("docling-tools.exe" if system.WINDOWS else "docling-tools")
     _run([str(tools), "models", "download", "-o", str(settings.models), *_READERS, *scans])
     say("Docling is installed, so PDF and Office files can be read")
@@ -120,8 +148,8 @@ def docling(
 def _install(venv: Path, python: Path, packages: list[str]) -> None:
     if uv := shutil.which("uv"):
         _run([uv, "venv", "--allow-existing", "--python", "3.13", str(venv)])
-        # On Linux and Windows it takes the version of PyTorch that fits the graphics card.
-        _run([uv, "pip", "install", "--torch-backend", "auto", "--python", str(python), *packages])
+        for_python = ["--torch-backend", _torch(), "--python", str(python)]
+        _run([uv, "pip", "install", *for_python, *packages])
     else:
         _run([sys.executable, "-m", "venv", str(venv)])
         _run([str(python), "-m", "pip", "install", *packages])

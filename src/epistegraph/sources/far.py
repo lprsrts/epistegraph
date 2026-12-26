@@ -6,7 +6,7 @@ what `epistegraph serve` does there, `Far` starts it with ssh and asks it, and `
 passages together with those of the map that is here.
 
 Both talk in lines of JSON over the input and output of ssh, so no port is opened. Nothing can be
-changed that way. Sources are added with Epistegraph on the other computer.
+changed that way. `sending` brings files there.
 
 The numbers of the sources there begin anew at 1. So that each source has one number, `FAR` is added
 to them here, and `FAR * PAGES` to the ids of their pages.
@@ -14,6 +14,8 @@ to them here, and `FAR * PAGES` to the ids of their pages.
 
 import json
 import queue
+import re
+import secrets
 import subprocess
 import tempfile
 import threading
@@ -21,23 +23,25 @@ import time
 from base64 import b64decode, b64encode
 from collections.abc import Callable, Collection, Iterable
 from dataclasses import asdict, replace
+from pathlib import Path
 from typing import IO, Any, Self
 
 import numpy
+from numpy.typing import NDArray
 
 from .. import config
-from . import link, source
+from . import cuttings, figures, link, sending, source, there
+from .copies import Copies, this
 from .map import Map
 from .passage import Near, Passage, Place, Vector
 from .source import PAGES, Card
 
 FAR = 1_000_000
 _PAGES = FAR * PAGES
-_SPEAKS = 1  # goes up when one side would not understand the other any more
+_SPEAKS = 2  # goes up when one side would not understand the other any more
 _WAIT = 90.0  # seconds for an answer
 _AGAIN = 30.0  # seconds until a computer that was not reached is tried again
-# ssh runs no login shell, so the folder where uv puts programs is often not in PATH.
-PROGRAM = 'PATH="$HOME/.local/bin:$PATH" exec epistegraph'
+_PIECE = 2_000_000  # bytes of a file in one answer
 
 
 class Away(RuntimeError):
@@ -61,15 +65,14 @@ def serve(settings: config.Settings, asked: IO[str], answers: IO[str]) -> None:
         for line in asked:
             try:
                 question = json.loads(line)
-                if not settings.map.is_file():
-                    raise ValueError("no source is read there yet")
                 # The map changes when sources are added there.
                 now = tuple(file.stat().st_mtime_ns for file in files if file.is_file())
-                if map is None or now != stamp:
+                if now != stamp:
                     if map:
                         map.close()
                     map = None
-                    map, stamp = Map(settings.map), now
+                    # Without its vectors it is being made for the first time.
+                    map, stamp = Map(settings.map) if len(now) == len(files) else None, now
                 answer = {"answer": _answer(settings, map, **question)}
             except Exception as error:
                 answer = {"error": str(error) or type(error).__name__}
@@ -79,16 +82,37 @@ def serve(settings: config.Settings, asked: IO[str], answers: IO[str]) -> None:
             map.close()
 
 
-def _answer(settings: config.Settings, map: Map, ask: str, **given: Any) -> Any:
+def _answer(settings: config.Settings, map: Map | None, ask: str, **given: Any) -> Any:
     match ask:
         case "hello":
+            if map is None:
+                return {"speaks": _SPEAKS, "model": settings.embed_model, "query_prefix": ""}
             about = json.loads(settings.map.with_suffix(".par.json").read_text(encoding="utf-8"))
             return {
                 "speaks": _SPEAKS,
                 "model": about["model"],
-                "dim": map.dim,
                 "query_prefix": map.query_prefix,
             }
+        case "doing":
+            return sending.doing(settings)
+        case "file":
+            _, card = link.source_of(Place(given["source"] * PAGES, "", 0), settings.sources)
+            with open(card.file, "rb") as file:
+                file.seek(given["at"])
+                return b64encode(file.read(_PIECE)).decode()
+        case "place":
+            at = link.position(Place(*given["place"]), settings.sources)
+            return at.page, at.line, at.unit
+        case "figures":
+            vectors = [numpy.frombuffer(b64decode(some), dtype="<f4") for some in given["vectors"]]
+            found = figures.near(
+                settings.figures, numpy.stack(vectors), given["n"], given["sources"]
+            )
+            return [asdict(some) for some in found]
+        case "figures_of":
+            return [asdict(some) for some in figures.get(settings.figures, given["ids"])]
+        case _ if map is None:
+            return []
         case "near":
             vector = numpy.frombuffer(b64decode(given["vector"]), dtype="<f4")
             found = map.near(vector, given["n"], given["sources"])
@@ -102,8 +126,32 @@ def _answer(settings: config.Settings, map: Map, ask: str, **given: Any) -> Any:
         case "cards":
             known = source.known(settings.map)
             cards = [source.card(folder) for folder in _folders(settings)]
-            return [[asdict(card), known[card.id][1]] for card in cards if card.id in known]
+            kept = Copies(settings.copies)
+            return [
+                [asdict(card), known[card.id][1], _origin(kept, card)]
+                for card in cards
+                if card.id in known
+            ]
+        case "cut":
+            places = [(Place(*place), columns) for *place, columns in given["places"]]
+            cell, ink = tuple(given["cell"]), given["ink"]
+            made = cuttings.cut(places, settings.map, settings.sources, settings.reader, cell, ink)
+            return [[*_row(place), columns, *some] for (place, columns), some in made.items()]
     raise ValueError(f"the version of Epistegraph there does not know {ask!r}")
+
+
+def _origin(kept: Copies, card: Card) -> dict[str, str] | None:
+    """Where a file that was sent stands on its own computer."""
+    if not (found := kept.origin(card.file)):
+        return None
+    computer, path = found
+    folder = kept.origin(card.folder) if card.folder else None
+    return {
+        "computer": computer.id,
+        "name": computer.name,
+        "file": path,
+        "folder": folder[1] if folder else "",
+    }
 
 
 def _folders(settings: config.Settings) -> list[Any]:
@@ -121,27 +169,37 @@ def _rows(passages: Iterable[Passage]) -> list[list]:
 # On the computer of the person.
 
 
+def of(settings: config.Settings) -> "Far | None":
+    """The library on the other computer of the settings, None when none is set."""
+    if not settings.library_on:
+        return None
+    return Far(settings.library_on, settings.embed_model, this(settings).id)
+
+
 class Far:
     """The library on another computer. Its functions may be called from any thread.
 
     The first call starts ssh, and `close` ends it. They raise `Away` when no answer comes. `model`
     is the name of the model that the questions are embedded with: the library there must have the
-    vectors of the same one. `command` is what is started instead of ssh.
+    vectors of the same one. `computer` is the id of the one that this runs on, as `copies.this`
+    says. `command` is what is started instead of ssh.
     """
 
-    def __init__(self, host: str, model: str, command: list[str] | None = None) -> None:
+    def __init__(
+        self, host: str, model: str, computer: str = "", command: list[str] | None = None
+    ) -> None:
         self.host = host
-        self._model = model
-        self._command = command or [
-            *("ssh", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10"),
-            *("-o", "ServerAliveInterval=15", "--", host, f"{PROGRAM} serve"),
-        ]
+        self._model, self._computer = model, computer
+        self._command = command or there.command(host, "serve")
         self._one_at_a_time = threading.Lock()
         self._process: subprocess.Popen[str] | None = None
         self._lines: queue.Queue[str | None] = queue.Queue()
         self._said: IO[str] | None = None
         self._failed: tuple[float, str] = (float("-inf"), "")
         self._cards: dict[int, tuple[Card, int]] | None = None
+        self._from: dict[int, str] = {}  # the name of the computer that has the file of a source
+        self._mine: set[int] = set()  # the sources whose files are of this computer
+        self._updated = False
         self.query_prefix = ""
 
     def close(self) -> None:
@@ -178,18 +236,95 @@ class Far:
         """The card of each source with its number of passages, by the number that it has here."""
         if self._cards is None:
             found = {}
-            for values, passages in self._ask("cards"):
+            self._from, self._mine = {}, set()
+            for values, passages, origin in self._ask("cards"):
                 card = Card(**values)
-                found[card.id + FAR] = replace(card, id=card.id + FAR), passages
+                number = card.id + FAR
+                card = replace(card, id=number)
+                if origin:
+                    card = replace(card, file=origin["file"], folder=origin["folder"])
+                    if origin["computer"] == self._computer:
+                        self._mine.add(number)
+                self._from[number] = origin["name"] if origin else self.host
+                found[number] = card, passages
             self._cards = found
         return self._cards
 
-    def address(self, place: Place) -> str:
-        """The address of the article of a passage. Raises ValueError for another kind of source."""
-        card, _ = self.cards()[place.page // PAGES]
-        if not card.site:
-            raise ValueError(f"the file is on {self.host}: {card.file}")
-        return link.article(card, place)
+    def forget(self) -> None:
+        """Ask for the cards again the next time, because sources were added or removed."""
+        self._cards = None
+
+    def is_mine(self, number: int) -> bool:
+        """Whether the file of a source was sent from this computer."""
+        self.cards()
+        return number in self._mine
+
+    def owner(self, number: int) -> str:
+        """The name of the computer that the file of a source is from."""
+        self.cards()
+        return self._from.get(number, self.host)
+
+    def doing(self) -> str:
+        """The last line of the reading that runs there, "" when none runs."""
+        return self._ask("doing")
+
+    def near_figures(
+        self, vectors: NDArray[numpy.float32], n: int, sources: Collection[int] = ()
+    ) -> list[figures.Figure]:
+        """As `figures.near`."""
+        packed = [b64encode(numpy.asarray(v, dtype="<f4").tobytes()).decode() for v in vectors]
+        numbers = [number - FAR for number in sources]
+        return _figures(self._ask("figures", vectors=packed, n=n, sources=numbers))
+
+    def get_figures(self, ids: Iterable[int]) -> list[figures.Figure]:
+        """As `figures.get`."""
+        return _figures(self._ask("figures_of", ids=[id - FAR for id in ids]))
+
+    def cut(
+        self, places: Collection[tuple[Place, int]], cell: tuple[int, int], ink: str
+    ) -> dict[tuple[Place, int], cuttings.Cutting]:
+        """As `cuttings.cut`. Nothing is cut out when no answer comes."""
+        asked = [[*_there(place), columns] for place, columns in places]
+        try:
+            rows = self._ask("cut", places=asked, cell=cell, ink=ink)
+        except Away:
+            return {}
+        return {
+            (_here(page, section, para), columns): tuple(some)
+            for page, section, para, columns, *some in rows
+        }
+
+    def position(self, place: Place, fetched: Path) -> link.Position:
+        """Where a passage stands: in the file on this computer when it has it, and else in a copy
+        that is put into the folder `fetched`.
+        """
+        number = place.page // PAGES
+        card = self.cards()[number][0]
+        if card.site:
+            page = place.page % PAGES
+            return link.Position(Path(), page, address=link.article(card, place))
+        page, line, unit = self._ask("place", place=_there(place))
+        file = Path(card.file)
+        if number not in self._mine or not file.is_file():
+            file = self._fetch(card, fetched)
+        return link.Position(file, page, line, unit)
+
+    def _fetch(self, card: Card, fetched: Path) -> Path:
+        """Get the file of a source, unless it was fetched before."""
+        name = re.split(r"[\\/]", card.file)[-1]
+        file = fetched / card.sha256[:16] / name
+        if file.is_file():
+            return file
+        file.parent.mkdir(parents=True, exist_ok=True)
+        coming = file.with_name(f".coming-{secrets.token_hex(4)}")
+        try:
+            with open(coming, "wb") as new:
+                while piece := b64decode(self._ask("file", source=card.id - FAR, at=new.tell())):
+                    new.write(piece)
+            coming.replace(file)
+        finally:
+            coming.unlink(missing_ok=True)
+        return file
 
     def _ask(self, ask: str, **given: Any) -> Any:
         with self._one_at_a_time:
@@ -231,8 +366,11 @@ class Far:
             raise self._fail(self._why()) from None
         except Away as error:
             raise self._fail(str(error)) from None
-        if hello["speaks"] != _SPEAKS:
-            raise self._fail(f"{self.host} has another version of Epistegraph")
+        if hello["speaks"] > _SPEAKS:
+            raise self._fail(f"the Epistegraph on {self.host} is newer than this one: update it")
+        if hello["speaks"] < _SPEAKS:
+            self._update()
+            return
         if hello["model"] != self._model:
             raise self._fail(
                 f"the library on {self.host} was embedded with {hello['model']}, and questions "
@@ -240,6 +378,18 @@ class Far:
             )
         self.query_prefix = hello["query_prefix"]
         self._failed = float("-inf"), ""
+
+    def _update(self) -> None:
+        """Put the Epistegraph that runs here there, which was made for an earlier one."""
+        self._end()
+        if self._updated:
+            raise self._fail(f"the Epistegraph on {self.host} is too old, and stays so")
+        self._updated = True
+        try:
+            there.install(self.host, lambda _: None)
+        except RuntimeError as error:
+            raise self._fail(str(error)) from None
+        self._begin()
 
     def _exchange(self, ask: str, given: dict[str, Any]) -> Any:
         """Send a question and wait for the answer. Raises EOFError when the connection ended."""
@@ -274,9 +424,7 @@ class Far:
             self._said.seek(0)
             lines = self._said.read().strip().splitlines()
         if code == 127:
-            return f"Epistegraph is not installed on {self.host}"
-        if lines and "invalid choice" in lines[-1]:
-            return f"Epistegraph on {self.host} is too old: it cannot be asked for its library"
+            return f"Epistegraph is not on {self.host} yet: `epistegraph there` puts it there"
         return f"{self.host} is not reached: {lines[-1] if lines else 'the connection ended'}"
 
     def _fail(self, reason: str) -> Away:
@@ -319,6 +467,11 @@ def _there(place: Place) -> tuple[int, str, int]:
     return place.page - _PAGES, place.section, place.para
 
 
+def _figures(rows: list[dict[str, Any]]) -> list[figures.Figure]:
+    found = [figures.Figure(**{**row, "place": Place(**row["place"])}) for row in rows]
+    return [figures.add_to(some, FAR) for some in found]
+
+
 def _read(rows: list[list]) -> list[Passage]:
     return [
         Passage(_here(page, section, para), title, text, kind)
@@ -332,8 +485,8 @@ class Joined:
     When the other computer does not answer, what is here is searched alone, and `away` says why.
     """
 
-    def __init__(self, map: Map | None, far: Far | None) -> None:
-        self._map, self._far = map, far
+    def __init__(self, map: Map | None, far: Far | None, figures: Path) -> None:
+        self._map, self._far, self._figures = map, far, figures
         self.away = ""
 
     @property
@@ -378,6 +531,27 @@ class Joined:
         if is_far(place.page // PAGES):
             return self._try(lambda: self._far.named(place, words, n), [])
         return self._map.named(place, words, n) if self._map else []
+
+    def near_figures(
+        self, vectors: NDArray[numpy.float32], n: int, sources: Collection[int] = ()
+    ) -> list[figures.Figure]:
+        """As `figures.near`, those that are here first."""
+        here = [number for number in sources if not is_far(number)]
+        there = [number for number in sources if is_far(number)]
+        found = []
+        if here or not sources:
+            found += figures.near(self._figures, vectors, n, here)
+        if self._far and (there or not sources):
+            found += self._try(lambda: self._far.near_figures(vectors, n, there), [])
+        return found
+
+    def get_figures(self, ids: Collection[int]) -> list[figures.Figure]:
+        """As `figures.get`."""
+        found = {some.id: some for some in figures.get(self._figures, [n for n in ids if n < FAR])}
+        if self._far and (there := [n for n in ids if n >= FAR]):
+            more = self._try(lambda: self._far.get_figures(there), [])
+            found |= {some.id: some for some in more}
+        return [found[id] for id in ids if id in found]
 
     def unsure(self, place: Place) -> bool:
         """Whether it cannot be said now if a passage is still there."""

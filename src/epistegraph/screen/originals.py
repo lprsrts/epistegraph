@@ -5,13 +5,10 @@ protocol of kitty, https://sw.kovidgoyal.net/kitty/graphics-protocol. So a pictu
 cut off like any text. Ghostty and kitty can do this.
 """
 
-import json
 import os
 import random
-import subprocess
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from functools import lru_cache
 from pathlib import Path
 
 from rich.console import Console, ConsoleOptions, RenderResult
@@ -20,12 +17,10 @@ from rich.segment import Segment
 from rich.style import Style
 
 from .. import system
-from ..sources import layout, link, readers, source
-from ..sources.map import Map
+from ..sources import cuttings, far, source
 from ..sources.passage import Place
 from . import typeset
 
-_LINE = 11.5  # points of a page that become one line of the terminal
 _SIGN = "\U0010eeee"
 # The n-th sign says "row n" or "column n", in the order of the protocol.
 _NUMBERS = [
@@ -43,8 +38,10 @@ _NUMBERS = [
 ]
 
 
-def can_show() -> bool:
-    """Say whether the terminal shows pictures where the signs stand."""
+def can_show(name: str = "") -> bool:
+    """Say whether the terminal shows pictures where the signs stand. `name` is what it says."""
+    if name:
+        return name.casefold().startswith(("ghostty", "kitty"))
     if os.environ.get("TMUX"):
         return False
     return os.environ.get("TERM_PROGRAM") == "ghostty" or os.environ.get("TERM") in (
@@ -88,10 +85,21 @@ class Original:
 
 
 class Originals:
-    """The pictures of the passages on the screen. `python` can run `readers/crop.py`."""
+    """The pictures of the passages on the screen. `python` can run `readers/crop.py`, and `there`
+    is the library on another computer, which cuts out its own. `cell` is the
+    size of a sign, as the terminal has said it.
+    """
 
-    def __init__(self, map: Path, sources: Path, python: Path) -> None:
-        self._map, self._sources, self._python = map, sources, python
+    def __init__(
+        self,
+        map: Path,
+        sources: Path,
+        python: Path,
+        there: far.Far | None,
+        cell: tuple[int, int] | None = None,
+    ) -> None:
+        self._map, self._sources, self._python, self._far = map, sources, python, there
+        self._cell = cell
         # A passage by its place and its room, a formula by its LaTeX.
         self._made: dict[tuple[Place, int] | str, Original | None] = {}
         self._next = random.randrange(0x100000, 0xE00000)  # not the numbers of another program
@@ -139,7 +147,7 @@ class Originals:
                     new = True
                 self._made[place] = made
         if fresh := [some for some in dict.fromkeys(formulas) if some and some not in self._made]:
-            cell = system.cell()
+            cell = system.cell(self._cell)
             for some in fresh:
                 made = typeset.picture(some, cell, columns, ink)
                 if made and made.rows <= len(_NUMBERS):
@@ -153,92 +161,15 @@ class Originals:
 
     def _cut(self, places: list[tuple[Place, int]], ink: str) -> dict[tuple[Place, int], Original]:
         """Cut out passages of one source."""
-        try:
-            folder, card = link.source_of(places[0][0], self._sources)
-            file = source.printed(folder, card)
-            if not file:
-                return {}
-            with Map(self._map) as map:
-                spans = map.spans([place for place, _ in places])
-                blocks = _blocks(folder, card.read, source.is_split_now(map.db, card.id))
-        except (OSError, ValueError):
-            return {}
-        wide, high = system.cell()
-        asked, lines = [], []
-        for place, columns in places:
-            if place not in spans:
-                continue
-            columns = min(columns, len(_NUMBERS))
-            if boxes := _boxes(blocks, *spans[place]):
-                asked.append((place, columns))
-                form = {"line": _LINE, "cell": [wide, high], "columns": columns, "ink": ink}
-                page = place.page % source.PAGES
-                lines.append({"page": page, "boxes": boxes, **form})
-        made = zip(asked, self._run("crop.py", [str(file)], lines), strict=False)
-        return {place: some for place, some in made if some}
-
-    def _run(self, name: str, args: list[str], lines: list[dict]) -> list[Original | None]:
-        """Let a program in `readers` make a picture for each line."""
-        program = Path(readers.__file__).parent / name
-        try:
-            done = subprocess.run(
-                [str(self._python), "-I", str(program), *args],
-                input="\n".join(map(json.dumps, lines)),
-                capture_output=True,
-                text=True,
-                timeout=60,
-            )
-        except (OSError, subprocess.TimeoutExpired):
-            return []
-        made: list[Original | None] = []
-        for line in done.stdout.splitlines():
-            across, down, png = line.split() if line else (0, 0, "")
-            fits = png and int(down) <= len(_NUMBERS)
-            made.append(Original(self._next, int(across), int(down), png) if fits else None)
-            self._next += 1
-        return made
-
-
-@lru_cache(maxsize=16)
-def _blocks(folder: Path, read: str, ordered: bool) -> tuple[source.Block, ...]:
-    """The blocks of a source. `read` is when it was read, so that a new reading is loaded.
-
-    `ordered` says whether the map counts them as `layout.in_order` puts them.
-    """
-    blocks = source.load(folder).blocks
-    return layout.in_order(blocks) if ordered else blocks
-
-
-def _boxes(blocks: Sequence[source.Block], first: int, last: int) -> list[tuple]:
-    """The boxes of a passage with their texts, and the formulas after it without a text.
-
-    An equation that is drawn as shapes can be missing among the blocks, so that only its number is
-    there. Then the box is the room of the equation, and the third value the box of the number.
-    """
-    page = [block for block in blocks if block.page == blocks[first].page]
-    whole = [
-        block
-        for block in blocks[first : last + 1]
-        if block.box and block.kind not in ("header", "footer", "picture", "index")
-    ]
-    for block in blocks[last + 1 :]:
-        silent = block.kind == "formula" and not (block.text or block.latex)
-        if not (silent and block.box and block.page == blocks[last].page):
-            break
-        if whole and layout.goes_back(block, whole[-1]):
-            break
-        whole.append(block)
-    boxes: list[tuple] = []
-    before: source.Block | None = None
-    for block in whole:
-        room = layout.room_of(block, page) if layout.is_number(block) else None
-        beside = before and before.kind == block.kind == "formula"
-        if room:
-            boxes.append((room, "", block.box))
-        elif beside and layout.share_a_line(boxes[-1][0], block.box):
-            one, other = boxes[-1][0], block.box
-            boxes[-1] = ((*map(min, one[:2], other[:2]), *map(max, one[2:], other[2:])), "")
+        cell = system.cell(self._cell)
+        fitting = {(place, min(columns, len(_NUMBERS))): columns for place, columns in places}
+        if far.is_far(places[0][0].page // source.PAGES):
+            cut = self._far.cut(list(fitting), cell, ink) if self._far else {}
         else:
-            boxes.append((block.box, block.text))
-        before = block
-    return boxes
+            cut = cuttings.cut(list(fitting), self._map, self._sources, self._python, cell, ink)
+        made = {}
+        for (place, columns), (across, down, png) in cut.items():
+            if down <= len(_NUMBERS):
+                made[place, fitting[place, columns]] = Original(self._next, across, down, png)
+                self._next += 1
+        return made

@@ -17,24 +17,24 @@ You need [uv](https://docs.astral.sh/uv/) and a terminal:
 
 ```bash
 uv tool install epistegraph
-epistegraph models use search here     # the model that finds passages, on this computer
-epistegraph models use rerank here     # the model that puts them in order
-epistegraph models install pdf         # Docling, for PDF, Office, web and e-book files, about 2 GB
+epistegraph tui
 ```
 
-Then choose the model that reads. It can use a plan that you already have, or a key:
+On the first start it offers to put two small models on your computer, 1.3 GB, and Docling, which reads PDF, Office, web and e-book files, 2 to 3 GB, or about 8 GB with an NVIDIA graphics card. While they are downloaded, you choose the model that reads. Then `/add` reads your first files.
+
+The same without the screen:
+
+```bash
+epistegraph models setup               # asks before each download, --without-pdf leaves out Docling
+epistegraph add ~/books/*.pdf ~/dev/project
+```
+
+The model that reads can use a plan that you already have, or a key:
 
 ```bash
 epistegraph set read_model claude-agent:MODEL      # the sign-in of Claude Code
 epistegraph login openai-chatgpt                   # or a ChatGPT plan: openai-chatgpt:MODEL
 epistegraph login anthropic                        # or a key: anthropic:MODEL
-```
-
-Add something to search in, and open the screen:
-
-```bash
-epistegraph add ~/books/*.pdf ~/dev/project
-epistegraph tui
 ```
 
 `uv tool upgrade epistegraph` brings a newer version. The [website](https://epistegraph.com) shows the screen, and the [wiki](https://github.com/lprsrts/epistegraph/wiki) has a guide for each part, how the search works, and what was measured.
@@ -150,27 +150,24 @@ The reading model is called through [Pydantic AI](https://github.com/pydantic/py
 
 ## A library on another computer
 
-A large library, such as a Wikipedia, can stay on a computer that you reach with ssh. It reads the files, keeps the passages and searches in them, and only the passages that were found are sent to yours. Your own books stay where they are, and a question is asked in both.
-
-On the other computer, which runs macOS or Linux, install Epistegraph and add the files:
+Your sources can live on a computer that you reach with ssh, such as a home server. It reads the files, keeps them and searches in them, and only the passages that were found are sent to yours. You use it from your own computer:
 
 ```bash
-uv tool install epistegraph
-epistegraph models install documents       # Docling without PDF files, about 200 MB; `pdf` for all
-epistegraph add simplewiki-20261201-pages-articles.xml.bz2
+epistegraph set library_on HOST            # its name, as ssh knows it
+epistegraph add --there ~/books            # sends the files, reads and keeps them there
+epistegraph set add_to there               # from now on new files go there without --there
 ```
 
-On yours, name it as ssh does:
+The first time, you are asked whether Epistegraph may be put there, for which it needs [uv](https://docs.astral.sh/uv/), and Docling when the files need it. Later the Epistegraph there always follows yours. That computer runs macOS or Linux, and its own settings say which models it uses: `epistegraph there models` shows them.
 
-```bash
-epistegraph set library_on HOST
-epistegraph sources                        # lists what is there too
-epistegraph there add FILE                 # runs a command of Epistegraph on that computer
-```
+- Only what is new or changed is sent. What sounds like a key or holds a private one stays on your computer, by the same rules as [here](#what-it-reads).
+- The reading goes on there when your computer sleeps or the connection is lost, and `epistegraph add` shows it again. Ctrl+C stops it.
+- `epistegraph add` without a file looks for changes in the folders of both places. A file stays where it was added first, unless you say `--there` or `--here`.
+- A question is asked in both places, and `/library` limits it. Enter opens the file on your computer. When it is not there any more, the copy is fetched into `fetched` in the home folder.
+- `epistegraph remove` takes a source out there and deletes the copy, but not your file.
+- `epistegraph there COMMAND` runs any other command on that computer. So a file that is there already, such as the export of a wiki, is added with `epistegraph there add FILE`.
 
-Both must find passages with the same model. The connection is that of ssh, no port is opened, and nothing can be changed through a search. When the computer is off, your own sources are searched alone, and the search says so. `/library` limits questions to some sources, here or there.
-
-Enter opens a wiki article on its site. Other files stay on that computer, so their passages are shown as text and cannot be opened from yours, and figures are only looked for in the sources that are here.
+Both must find passages with the same model. The connection is that of ssh, and no port is opened. When the computer is off, your own sources are searched alone, and the search says so. When its graphics card is full, PDF files are read with the processor, about one page in a second.
 
 ## Finding your way in the code
 
@@ -192,9 +189,13 @@ src/epistegraph/
     source.py      splits a text into passages and writes the map
     map.py         finds the passages near a question
     far.py         the same in the library of another computer
+    sending.py     reads files into that library, from both sides
+    copies.py      the files that were sent there
+    there.py       puts Epistegraph on that computer
     figures.py     the same for figures
     libraries.py   choices of sources with a name
     link.py        opens a file at the page of a passage
+    cuttings.py    cuts passages out of a PDF file as they are printed
   search/    from a question back to what it rests on
     backward.py    the search, with every prompt it uses
     trail.py       keeps searches, reasoning and what you know
@@ -204,6 +205,7 @@ src/epistegraph/
     jobs.py        the jobs, the models that can do them, and the way to each
     reading.py     the one place where a prompt is sent to the reading model
     manage.py      what `/models` does
+    setup.py       what the first start offers
   screen/    what `epistegraph tui` shows
     tui.py         the screen and its keys
     commands.py    the slash commands and their lists
@@ -244,6 +246,7 @@ A few words mean one thing everywhere, in the code too: a **source** is one file
 | `read_model` | `EPISTEGRAPH_READ_MODEL` | not set: no question is answered | the model that searches, as `provider:model` |
 | `theme` | `EPISTEGRAPH_THEME` | `auto` | the look of the screen, by its name in `/theme` |
 | `library_on` | `EPISTEGRAPH_LIBRARY_ON` | not set | the computer with a further library, by its name for ssh |
+| `add_to` | `EPISTEGRAPH_ADD_TO` | `here` | where new files are read and kept: `here`, or `there` on the computer of `library_on` |
 | `reader` | `EPISTEGRAPH_READER` | the one in `docling/venv` in the home folder | the Python of the environment with Docling |
 
 The settings file and the kept keys and sign-ins are not in the home folder. They are `epistegraph/settings.json` and `epistegraph/auth.json` under `XDG_CONFIG_HOME`, by default under `~/.config`.

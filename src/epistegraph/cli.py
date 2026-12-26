@@ -25,7 +25,7 @@ from .search import trail
 from .search.backward import Search
 from .search.compute import Unreadable
 from .search.desk import at_desk
-from .sources import far, intake, libraries, source
+from .sources import far, intake, libraries, sending, source, there
 from .sources.map import Map
 from .store import Store
 from .wording import count, has, one_line, why_failed
@@ -345,7 +345,11 @@ def manage_models(
                     "  ".join(f"{text:{room}}" for text, room in zip(row, wide, strict=False))
                     + f"  {row[3]}"
                 )
+            if any(row[3] == "not set up" for row in rows[:2]):
+                print("\n`epistegraph models setup` puts what is needed on this computer.")
             print("\nChange one with `epistegraph models use JOB PLACE`, as in `use search here`.")
+        case "setup":
+            set_up(settings, agree, not args.without_pdf)
         case "list":
             for model in jobs.CATALOGUE:
                 state = "downloaded" if model.is_here(settings) else "not downloaded"
@@ -444,31 +448,71 @@ def show_sources(settings: config.Settings, words: Sequence[str] = ()) -> None:
         text = "".join(f"  ({number:,}: {some})" for some, number in counts.items())
         print(one_line(f"  +  {root}  {_parts(shelf, numbers)}, {size(numbers)}{text}"))
     if settings.library_on:
-        there = far.Far(settings.library_on, settings.embed_model)
         try:
-            cards = there.cards()
+            shown += _show_far(settings, words)
         except far.Away as error:
             print(one_line(f"The sources on another computer are not shown: {error}"))
             return
-        finally:
-            there.close()
-        for name, numbers in intake.grouped({number: card for number, (card, _) in cards.items()}):
-            if has(name, words):
-                shown += 1
-                passages = count(sum(cards[number][1] for number in numbers), "passage")
-                at = f"{numbers[0]}-{numbers[-1]}" if len(numbers) > 1 else f"{numbers[0]}"
-                print(one_line(f"{at}  {name}  on {settings.library_on}, {passages}"))
     if not shown:
         print("No source has these words in its name.")
 
 
-def remove(name: str, settings: config.Settings, agree: Callable[[str], bool]) -> None:
-    """Remove a source, or all of an added folder, when `agree` consents.
+def _show_far(settings: config.Settings, words: Sequence[str]) -> int:
+    """Print the sources on the other computer. Returns how many lines. Raises `Away`."""
+    library = far.of(settings)
+    try:
+        cards = library.cards()
+        doing = library.doing()
+    finally:
+        library.close()
+    groups: dict[str, list[int]] = {}
+    for name, numbers in intake.grouped({number: card for number, (card, _) in cards.items()}):
+        folder = cards[numbers[0]][0].folder
+        if words or not folder or cards[numbers[0]][0].kind == "wiki":
+            groups[f"{numbers[0]} {name}"] = list(numbers)
+        else:
+            groups.setdefault(folder, []).extend(numbers)
+    shown = 0
+    for some, numbers in groups.items():
+        first = cards[numbers[0]][0]
+        in_folder = some == first.folder
+        name = some if in_folder else some.partition(" ")[2]
+        if not has(name, words):
+            continue
+        shown += 1
+        text = count(sum(cards[number][1] for number in numbers), "passage")
+        if in_folder:
+            text = f"{count(len(numbers), 'file')}, {text}"
+        at = "  +  " if in_folder else f"{numbers[0]}"
+        if not in_folder and len(numbers) > 1:
+            at += f"-{numbers[-1]}"
+        owner = library.owner(numbers[0])
+        whose = "" if library.is_mine(numbers[0]) or owner == library.host else f", from {owner}"
+        print(one_line(f"{at}  {name}  on {library.host}{whose}, {text}"))
+    if doing:
+        print(one_line(f"{library.host} is reading at the moment: {doing}"))
+    return shown
 
-    `name` is the name or the number of a source, or the path of the folder. Its passages go
-    away. The file that it was made from stays.
+
+def remove(names: Sequence[str], settings: config.Settings, agree: Callable[[str], bool]) -> None:
+    """Remove sources, or all of an added folder, when `agree` consents.
+
+    Each of `names` is the name or the number of a source, or the path of a folder. Its passages go
+    away. The files that they were made from stay. What is on the other computer is removed there.
     Raises ValueError when there is no such source.
     """
+    if len(names) > 1:  # as another computer asks for them
+        shelf = intake.Shelf(settings.sources)
+        numbers = [int(name) for name in names if re.fullmatch("[0-9]+", name)]
+        if len(numbers) < len(names) or (odd := set(numbers) - shelf.folders.keys()):
+            what = next(iter(set(names) - set(map(str, numbers))), "") or min(odd)
+            raise ValueError(f"there is no source with the number {what}")
+        if not agree(f"This removes {count(len(numbers), 'source')}. Remove them?"):
+            sys.exit("Nothing was removed.")
+        intake.take_out(numbers, shelf, settings)
+        print(f"{count(len(numbers), 'source')} removed.")
+        return
+    name = names[0]
     shelf = intake.Shelf(settings.sources)
     root = Path(os.path.abspath(Path(name).expanduser()))
     names = {
@@ -484,6 +528,9 @@ def remove(name: str, settings: config.Settings, agree: Callable[[str], bool]) -
         text = f"This removes the {count(len(named), 'source')} of {root}"
     elif named:
         text = f"This removes {names[named[0]]}"
+    elif settings.library_on:
+        _remove_far(name, root, settings, agree)
+        return
     else:
         raise ValueError(f"there is no source {name!r}, `epistegraph sources` lists them")
     if settings.map.is_file():
@@ -495,6 +542,174 @@ def remove(name: str, settings: config.Settings, agree: Callable[[str], bool]) -
         sys.exit("Nothing was removed.")
     intake.take_out(named, shelf, settings)
     print(one_line(f"{names[named[0]] if len(named) == 1 else root} is removed."))
+
+
+def _remove_far(
+    name: str, root: Path, settings: config.Settings, agree: Callable[[str], bool]
+) -> None:
+    """Remove a source, a wiki or a folder that is on the other computer."""
+    host = settings.library_on
+    library = far.of(settings)
+    try:
+        cards = {number: card for number, (card, _) in library.cards().items()}
+        sizes = {number: size for number, (_, size) in library.cards().items()}
+        mine = {number for number in cards if library.is_mine(number)}
+    finally:
+        library.close()
+    plain = normalize("NFC", name)
+    found: tuple[int, ...] = ()
+    if re.fullmatch("[0-9]+", name) and int(name) in cards:
+        found = (int(name),)
+    for title, numbers in intake.grouped(cards):
+        if not found and normalize("NFC", title) == plain:
+            found = numbers
+    if not found:
+        found = tuple(n for n in sorted(mine) if str(root) in (cards[n].folder, cards[n].file))
+    if not found:
+        raise ValueError(f"there is no source {name!r}, `epistegraph sources` lists them")
+    what = cards[found[0]].name if len(found) == 1 else f"the {len(found)} sources of {name}"
+    passages = count(sum(sizes[number] for number in found), "passage")
+    text = f"This removes {what} with {passages} from {host}"
+    sent = mine >= set(found)
+    text += ", and the copy there. Your file stays here" if sent else ""
+    if not agree(f"{text}. Remove {'it' if len(found) == 1 else 'them'}?"):
+        sys.exit("Nothing was removed.")
+    if there.run(host, ["remove", "--yes", *(str(number - far.FAR) for number in found)]):
+        raise RuntimeError(f"{host} did not remove it")
+    with Store(settings.state, settings.map.stem) as store:
+        libraries.leave_out(store, found)
+
+
+def add(
+    paths: Sequence[Path],
+    settings: config.Settings,
+    where: str | None,
+    agree: Callable[[str], bool],
+    *,
+    formulas: bool,
+    again: bool,
+    listed: dict[Path, list[Path]] | None = None,
+) -> int:
+    """Read files into the library here or on the other computer. Returns the exit code.
+
+    What was added before stays where it is, unless `where` says another place. Something new goes
+    to the place of the setting `add_to`. Without `paths` the folders in both places are looked
+    through again.
+    """
+    if where == config.THERE and not settings.library_on:
+        raise ValueError(
+            "no other computer is set: `epistegraph set library_on HOST` names it as ssh does"
+        )
+    here, away = list(paths), []
+    if settings.library_on and where != config.HERE:
+        here, away = _places(paths, settings, where)
+    if here and listed is None:
+        settings = _prepare(here, settings, agree)
+    missed = 0
+    folders = not paths and where != config.THERE
+    if here or folders and (not away or intake.Shelf(settings.sources).roots):
+        with system.alone(settings.busy):
+            done, missed = intake.add(
+                here, settings, formulas=formulas, again=again, agree=agree, listed=listed
+            )
+            if done:
+                with plain_errors(
+                    "The files are read and kept, but the building",
+                    "; `epistegraph build` goes on later",
+                ):
+                    intake.build(settings)
+    code = 0
+    if away:
+        code = sending.add(away, settings, formulas=formulas, again=again, agree=agree)
+    return code or int(missed > 0)
+
+
+def _prepare(
+    paths: Sequence[Path], settings: config.Settings, agree: Callable[[str], bool]
+) -> config.Settings:
+    """Offer what is missing to read these files on this computer, and return the new settings."""
+    from .models import setup  # loaded only when used
+
+    if lacks := setup.lacks(settings):
+        if not agree(setup.question(settings, lacks)):
+            raise ValueError(
+                "nothing was read, because no model is set up. `epistegraph models use` lets it "
+                "run elsewhere"
+            )
+        setup.models(settings, lacks, print)
+        settings = config.read()
+    if install.lacks_docling(settings):
+        kinds = setup.kinds_of(paths, settings)
+        what = setup.lacks_reader(settings, kinds)
+        about = install.docling_size() if what == "pdf" else "about 200 MB"
+        some = "PDF files and pictures" if what == "pdf" else "such documents"
+        if what and agree(f"Reading {some} needs Docling. Install it, {about}?"):
+            install.docling(settings, print, only_documents=what == "documents")
+    return settings
+
+
+def set_up(settings: config.Settings, agree: Callable[[str], bool], pdf: bool) -> None:
+    """Get what is missing to search on this computer, and with `pdf` to read every file."""
+    from .models import setup  # loaded only when used
+
+    lacks = setup.lacks(settings)
+    if lacks and agree(setup.question(settings, lacks)):
+        setup.models(settings, lacks, print)
+        settings, lacks = config.read(), []
+    if pdf and install.lacks_docling(settings):
+        about = install.docling_size()
+        if agree(f"PDF files, pictures and Office files are read by Docling. Install it, {about}?"):
+            install.docling(settings, print)
+    if lacks:
+        return
+    setup.build(settings)
+    print("Files can be read and searched.")
+    if not settings.read_model:
+        print(
+            "One thing is left, the model that chooses the passages: `epistegraph set read_model "
+            "claude-agent:MODEL` takes the sign-in of Claude Code, and /model on the screen shows "
+            "what else you can use."
+        )
+
+
+def _places(
+    paths: Sequence[Path], settings: config.Settings, where: str | None
+) -> tuple[list[Path], list[Path]]:
+    """Which of the paths belong to this computer, and which to the other one."""
+    if paths and where == config.THERE:
+        return [], list(paths)
+    library = far.of(settings)
+    try:
+        cards = [card for number, (card, _) in library.cards().items() if library.is_mine(number)]
+        running = "" if paths else library.doing()
+    except far.Away as error:
+        if where == config.THERE or paths and settings.add_to == config.THERE:
+            raise
+        print(one_line(f"Only this computer is looked at: {error}"), file=sys.stderr)
+        return list(paths), []
+    finally:
+        library.close()
+    roots = {card.folder for card in cards if card.folder}
+    if not paths:
+        if running:
+            print(f"{settings.library_on} is reading at the moment:")
+            sending.follow(settings)
+        if where == config.THERE and not roots:
+            raise ValueError(f"no folder of this computer was added on {settings.library_on} yet")
+        return [], [Path(root) for root in sorted(roots)]
+    shelf = intake.Shelf(settings.sources)
+    known_here = {normalize("NFC", str(root)) for root in shelf.roots} | shelf.by_file.keys()
+    known_there = roots | {card.file for card in cards}
+    here, away = [], []
+    for path in paths:
+        full = os.path.abspath(path)
+        if normalize("NFC", full) in known_here:
+            here.append(path)
+        elif full in known_there or settings.add_to == config.THERE:
+            away.append(path)
+        else:
+            here.append(path)
+    return here, away
 
 
 def show_libraries(
@@ -597,15 +812,22 @@ def show_log() -> None:
 
 
 def run_there(words: Sequence[str], settings: config.Settings) -> int:
-    """Run a command of Epistegraph on the computer that holds the further library."""
+    """Run a command of Epistegraph on the computer that holds the further library.
+
+    Without a command this Epistegraph is put there, or the one there is brought up to date.
+    """
     host = settings.library_on
     if not host:
         raise ValueError(
             "no other computer is set: `epistegraph set library_on HOST` names it as ssh does"
         )
+    if not words:
+        there.install(host, print)
+        print(f"Epistegraph is ready on {host}.")
+        return 0
     # With a terminal there, Ctrl+C stops the program there too.
     terminal = ["-t"] if sys.stdin.isatty() else []
-    command = f"{far.PROGRAM} {shlex.join(words)}"
+    command = f"{there.PROGRAM} {shlex.join(words)}"
     try:
         return subprocess.run(["ssh", *terminal, "--", host, command]).returncode
     except KeyboardInterrupt:
@@ -647,6 +869,24 @@ def main(argv: list[str] | None = None) -> None:
         action="store_true",
         help="read a file again that did not change, or a new edition of one with its name",
     )
+    places = adding.add_mutually_exclusive_group()
+    places.add_argument(
+        "--there",
+        dest="where",
+        action="store_const",
+        const=config.THERE,
+        help="send the files to the computer of the setting library_on, and read and keep them "
+        "there",
+    )
+    places.add_argument(
+        "--here",
+        dest="where",
+        action="store_const",
+        const=config.HERE,
+        help="read them on this computer, also when the setting add_to is `there`",
+    )
+    # Used by `receive` only: the files that another computer has chosen.
+    adding.add_argument("--listed", type=user_path, help=argparse.SUPPRESS)
     building = commands.add_parser(
         "build", help="bring the map up to date with the sources, with a vector for every passage"
     )
@@ -659,7 +899,7 @@ def main(argv: list[str] | None = None) -> None:
     listing.add_argument("words", nargs="*", metavar="WORD", help="only names with all these words")
     removing = commands.add_parser("remove", help="remove a source or a folder, but no file")
     removing.add_argument(
-        "source", metavar="SOURCE", help="its number, its name, or the added folder"
+        "source", nargs="+", metavar="SOURCE", help="its number, its name, or the added folder"
     )
     for some in (adding, removing):
         some.add_argument("--yes", action="store_true", help="agree without being asked")
@@ -727,6 +967,11 @@ def main(argv: list[str] | None = None) -> None:
     )
     doing = managing.add_subparsers(dest="doing", metavar="ACTION")
     names = [job.name for job in jobs.JOBS]
+    starting = doing.add_parser("setup", help="put what is needed on this computer, step by step")
+    starting.add_argument(
+        "--without-pdf", action="store_true", help="only the models, which is much smaller"
+    )
+    starting.add_argument("--yes", action="store_true", help="agree without being asked")
     using = doing.add_parser("use", help="let a job be done by another model or in another place")
     using.add_argument("job", choices=names)
     using.add_argument(
@@ -762,12 +1007,15 @@ def main(argv: list[str] | None = None) -> None:
         doing.add_parser(name, help=about).add_argument(
             "model", choices=[model.name for model in jobs.CATALOGUE], metavar="MODEL"
         )
-    there = commands.add_parser(
+    elsewhere = commands.add_parser(
         "there",
-        help="run a command on the computer of the setting library_on, such as `there sources`",
+        help="run a command on the computer of the setting library_on, such as `there sources`; "
+        "without one, put this Epistegraph there",
     )
-    there.add_argument("words", nargs=argparse.REMAINDER, metavar="COMMAND")
+    elsewhere.add_argument("words", nargs=argparse.REMAINDER, metavar="COMMAND")
     commands.add_parser("serve", help="answer another computer that asks this one with ssh")
+    receiving = commands.add_parser("receive", help="read files that another computer sends")
+    receiving.add_argument("--version", action="store_true", help="only say which version this is")
     commands.add_parser(
         "status", help="show the settings, what is kept and what the reading model would use"
     )
@@ -783,27 +1031,31 @@ def main(argv: list[str] | None = None) -> None:
     match args.command:
         case "add":
             with plain_errors("The reading"):
+                paths, listed = args.files, None
+                if args.listed:
+                    asked = json.loads(args.listed.read_text(encoding="utf-8"))
+                    args.formulas, args.again = asked["formulas"], asked["again"]
+                    paths = [Path(path) for path in asked["paths"]]
+                    listed = {Path(k): [Path(f) for f in v] for k, v in asked["listed"].items()}
                 try:
-                    done, missed = intake.add(
-                        args.files,
+                    code = add(
+                        paths,
                         config.read(),
+                        args.where,
+                        agree,
                         formulas=args.formulas,
                         again=args.again,
-                        agree=agree,
+                        listed=listed,
                     )
                 except KeyboardInterrupt:
                     sys.exit("\nThe reading was given up. The same command goes on with it.")
-            if done:
-                with plain_errors(
-                    "The files are read and kept, but the building",
-                    "; `epistegraph build` goes on later",
-                ):
-                    intake.build(config.read())
-            if missed:
-                sys.exit(1)
+            if code:
+                sys.exit(code)
         case "build":
             with plain_errors("The building"):
-                intake.build(config.read(), again=args.again)
+                settings = config.read()
+                with system.alone(settings.busy):
+                    intake.build(settings, again=args.again)
         case "sources":
             with plain_errors("The command"):
                 show_sources(config.read(), args.words)
@@ -814,7 +1066,9 @@ def main(argv: list[str] | None = None) -> None:
         case "remove":
             with plain_errors("The removing"):
                 try:
-                    remove(args.source, config.read(), agree)
+                    settings = config.read()
+                    with system.alone(settings.busy):
+                        remove(args.source, settings, agree)
                 except KeyboardInterrupt:
                     sys.exit("\nThe removing was given up. The same command does the rest.")
         case "open":
@@ -871,6 +1125,13 @@ def main(argv: list[str] | None = None) -> None:
         case "serve":
             answers, sys.stdout = sys.stdout, sys.stderr
             far.serve(config.read(), sys.stdin, answers)
+        case "receive":
+            settings = config.read()
+            if args.version:
+                print(there.version(), "busy" if system.is_taken(settings.busy) else "")
+                return
+            answers, sys.stdout = sys.stdout, sys.stderr
+            sending.receive(settings, sys.stdin.buffer, answers)
         case "status":
             with plain_errors("The command"):
                 status(config.read())

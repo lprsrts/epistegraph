@@ -16,12 +16,12 @@ from unicodedata import normalize
 import numpy
 from numpy.typing import NDArray
 
-from .. import config
+from .. import config, system
 from ..models import jobs
 from ..search import trail
 from ..store import Store
 from ..wording import count, one_line, why_failed
-from . import figures, files, libraries, reembed, source
+from . import copies, figures, files, libraries, reembed, source
 from .readers import plain
 from .source import Card
 
@@ -175,6 +175,7 @@ def add(
     again: bool = False,
     agree: Callable[[str], bool] = lambda question: False,
     run: Callable[..., Any] = subprocess.run,
+    listed: Mapping[Path, Sequence[Path]] | None = None,
 ) -> tuple[int, int]:
     """Read files, and all files in folders, into the folder of the sources.
 
@@ -185,7 +186,8 @@ def add(
     one that changed is. When a file was moved, its new place is noted. A second file with the same
     content is passed over. With `again` every file is read again, and a file whose place is not
     known takes the place of the source with its name, such as a new edition. When files of a folder
-    are gone, `agree` is asked whether to remove their sources.
+    are gone, `agree` is asked whether to remove their sources. `listed` has the files of a folder
+    that were chosen already, on the computer that sent them.
 
     A PDF file or a picture is read by the Python program `settings.reader`, which runs the reader
     program `readers/with_docling.py`. `run` runs a command, as `subprocess.run` does. A reading
@@ -208,7 +210,7 @@ def add(
     for path in paths:
         path = Path(os.path.abspath(path))
         if path.is_dir():
-            _add_folder(path, reading, agree)
+            _add_folder(path, reading, agree, (listed or {}).get(path))
         elif path.is_file():
             what = reading.file(path, None)
             if what:
@@ -219,12 +221,21 @@ def add(
     return reading.done, reading.failed
 
 
-def _add_folder(root: Path, reading: "_Reading", agree: Callable[[str], bool]) -> None:
+def _add_folder(
+    root: Path,
+    reading: "_Reading",
+    agree: Callable[[str], bool],
+    listed: Sequence[Path] | None = None,
+) -> None:
     """Read what is new or changed in the folder, and say in a few lines what was found."""
-    found = files.find(root, without=reading.settings.home)
-    pdfs = sum(files.kind_of(file) == "pdf" for file in found.files)
-    say = f"{root}: {count(len(found.files), 'file')} to look at"
-    print(one_line(say + (f", {pdfs} of them PDF" if pdfs else "")), flush=True)
+    if listed is None:
+        found = files.find(root, without=reading.settings.home)
+    else:
+        found = files.Found(list(listed))
+    if listed is None:  # else the computer that sent them has said it
+        pdfs = sum(files.kind_of(file) == "pdf" for file in found.files)
+        say = f"{root}: {count(len(found.files), 'file')} to look at"
+        print(one_line(say + (f", {pdfs} of them PDF" if pdfs else "")), flush=True)
     counts: dict[str, int] = {}
     for file in found.files:
         if what := reading.file(file, root):
@@ -232,10 +243,7 @@ def _add_folder(root: Path, reading: "_Reading", agree: Callable[[str], bool]) -
     for what, number in counts.items():
         print(f"  {number:,} {what}")
     if found.left_out:
-        reasons = sorted(found.left_out.items(), key=lambda item: -len(item[1]))
-        listed = ", ".join(f"{len(some):,} {reason}" for reason, some in reasons[:8])
-        more = sum(len(some) for _, some in reasons[8:])
-        print(one_line(f"  left out: {listed}" + (f", {more:,} others" if more else "")))
+        print(one_line(f"  left out: {left_out(found)}"))
     shelf = reading.shelf
     gone = [n for n in shelf.within(root) if not Path(shelf.cards[n].file).is_file()]
     if gone:
@@ -244,6 +252,14 @@ def _add_folder(root: Path, reading: "_Reading", agree: Callable[[str], bool]) -
         if agree(f"{text}: {names}. Remove them from the sources?"):
             take_out(gone, shelf, reading.settings)
             print(f"  {len(gone):,} removed")
+
+
+def left_out(found: files.Found) -> str:
+    """How many files of a folder were left out, for the most common reasons."""
+    reasons = sorted(found.left_out.items(), key=lambda item: -len(item[1]))
+    said = ", ".join(f"{len(some):,} {reason}" for reason, some in reasons[:8])
+    more = sum(len(some) for _, some in reasons[8:])
+    return said + (f", {more:,} others" if more else "")
 
 
 class _Reading:
@@ -289,6 +305,7 @@ class _Reading:
         number = shelf.by_file.get(_plain(str(file)))
         if number is None and (same := shelf.by_sum.get(sha256)) and not self.again:
             if Path(shelf.cards[same].file).is_file():
+                copies.Copies(self.settings.copies).drop(file)
                 self.done += 1
                 return "left out, the same as another file"
             name = shelf.name(file, root, same)
@@ -521,7 +538,8 @@ class _Reading:
         command += ["--id", str(number), "--models", str(settings.models)]
         if self.formulas:
             command.append("--formulas")
-        if self.run(command, check=False).returncode != 0:
+        hidden = {"CUDA_VISIBLE_DEVICES": ""} if system.graphics_are_full() else {}
+        if self.run(command, check=False, env=os.environ | hidden).returncode != 0:
             self.failed += 1  # the program said why
             return False
         source.note(into, name=name, folder=str(root or ""))
@@ -738,14 +756,26 @@ def _source_folders(folder: Path, tell: Callable[[str], None]) -> list[Path]:
 
 
 def take_out(numbers: Sequence[int], shelf: Shelf, settings: config.Settings) -> None:
-    """Remove sources. The folders go last, so after a stop the same call does the rest."""
+    """Remove sources, and the copies of files that another computer has sent for them.
+
+    The folders go last, so after a stop the same call does the rest.
+    """
     if settings.map.is_file():
         with Store(settings.state, settings.map.stem) as store:
             libraries.leave_out(store, numbers)
         source.remove(numbers, settings.map)
     figures.drop(settings.figures, numbers)
+    kept = copies.Copies(settings.copies)
+    roots = {card.folder for number in numbers if (card := shelf.cards.get(number))}
     for number in numbers:
+        card = shelf.cards.get(number)
         folder = shelf.drop(number)
+        # The parts of a wiki share their file.
+        if card and not any(some.file == card.file for some in shelf.cards.values()):
+            kept.drop(card.file)
         if (settings.again / folder.name).is_dir():
             shutil.rmtree(settings.again / folder.name)
         shutil.rmtree(folder)
+    for root in map(Path, roots - {""}):
+        if not shelf.within(root):  # what is left there could not be read
+            kept.drop_folder(root)

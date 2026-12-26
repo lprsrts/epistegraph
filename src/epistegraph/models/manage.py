@@ -21,6 +21,7 @@ _WAIT = 120  # seconds until a server that was started must answer
 class State:
     """How it stands with a job. `trouble` is "" when it can be done.
 
+    `is_chosen` is whether the person has said where the model runs.
     `container` is the one with its server on another computer, when it was looked for and found.
     """
 
@@ -28,6 +29,7 @@ class State:
     place: str
     trouble: str
     container: remote.Container | None = None
+    is_chosen: bool = True
 
     @property
     def line(self) -> str:
@@ -35,7 +37,16 @@ class State:
             return "ready"
         if self.container and not self.container.running:
             return "off, but it can be started"
+        if not self.is_chosen:
+            return "not set up"
         return f"does not work: {self.trouble}"
+
+
+def is_chosen(settings: config.Settings, job: Job) -> bool:
+    """Whether the person has said where the model of this job runs."""
+    if job.of(settings, "on") or settings.embed_ssh:
+        return True
+    return job.of(settings, "url") != config.default(f"{job.prefix}_url")
 
 
 def place_of(settings: config.Settings, job: Job) -> str:
@@ -62,7 +73,13 @@ def look(settings: config.Settings, job: Job) -> State:
             container = servers.container(settings, job)
         except RuntimeError as error:
             trouble = str(error)
-    return State(model_of(settings, job), place_of(settings, job), trouble, container)
+    return State(
+        model_of(settings, job),
+        place_of(settings, job),
+        trouble,
+        container,
+        is_chosen(settings, job),
+    )
 
 
 def look_at_all(settings: config.Settings) -> list[State]:

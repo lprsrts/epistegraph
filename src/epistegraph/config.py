@@ -22,6 +22,7 @@ NAMES = (
     "read_model",
     "reader",
     "library_on",
+    "add_to",
     "embed_on",
     "embed_file",
     "rerank_on",
@@ -33,6 +34,7 @@ NAMES = (
     "theme",
 )
 HERE, DIRECT = "here", "direct"  # places of a model that are not the name of a host
+THERE = "there"  # the computer of `library_on`, as the place for new sources
 
 _EMBED_URL = "http://127.0.0.1:8090/v1/embeddings"
 _EMBED_MODEL = "qwen3-embedding-4k"
@@ -46,6 +48,7 @@ _DEFAULTS = {
     "rerank_model": "qwen3-reranker-0.6b",
     "vision_model": "qwen3-vl-4b",
     "theme": "auto",
+    "add_to": HERE,
 }
 
 
@@ -62,7 +65,8 @@ class Settings:
     with Docling. `embed_on`, `rerank_on`, `vision_on`: where these models run, HERE, DIRECT or the
     name of a host for ssh, and None for what `embed_ssh` says. `embed_file`, `rerank_file`,
     `vision_file`: which model runs when that is HERE, by its name or as the path of a GGUF file.
-    `library_on`: the host, reached with ssh, that holds a further library, or None.
+    `library_on`: the host, reached with ssh, that holds a further library, or None. `add_to`: where
+    new sources are read and kept, HERE or THERE, which is that host.
     `rerank_model`, `vision_model`: the names that these servers get. `theme`: the look of the
     screen, by its name in `screen/looks.py`, or "auto".
     """
@@ -78,6 +82,7 @@ class Settings:
     read_model: str | None
     reader: Path
     library_on: str | None = None
+    add_to: str = _DEFAULTS["add_to"]
     embed_on: str | None = None
     embed_file: str | None = None
     rerank_on: str | None = None
@@ -97,6 +102,21 @@ class Settings:
     def again(self) -> Path:
         """The folder for sources that are being read again. The old ones stay until the end."""
         return self.home / "again"
+
+    @property
+    def copies(self) -> Path:
+        """The folder with the files that other computers have sent to this one."""
+        return self.home / "files"
+
+    @property
+    def fetched(self) -> Path:
+        """The folder with files of the other computer that were opened here."""
+        return self.home / "fetched"
+
+    @property
+    def busy(self) -> Path:
+        """The file that is locked while the sources are changed."""
+        return self.home / "busy"
 
     @property
     def map(self) -> Path:
@@ -174,6 +194,7 @@ def read(environ: Mapping[str, str] = os.environ) -> Settings:
         vision_file=values.get("vision_file"),
         vision_model=values.get("vision_model", _DEFAULTS["vision_model"]),
         theme=values.get("theme", _DEFAULTS["theme"]),
+        add_to=values.get("add_to", HERE),
         **{
             name: _host(values[name], label(name))
             for name in ("library_on", "embed_on", "rerank_on", "vision_on")
@@ -239,6 +260,11 @@ def drop(name: str, environ: Mapping[str, str] = os.environ) -> bool:
     del kept[name]
     _write(file, kept)
     return True
+
+
+def default(name: str) -> str | None:
+    """The value of a setting that nobody has set."""
+    return _DEFAULTS.get(name)
 
 
 def variable_of(name: str) -> str:
@@ -311,6 +337,12 @@ def _checked(name: str, value: str) -> str:
                 raise ValueError(f"{name} must have the form provider:model, not {value!r}")
         case "home" | "reader":
             return _path(value, name)
+        case "add_to":
+            if value not in (HERE, THERE):
+                raise ValueError(
+                    f"{name} is {HERE!r} for this computer or {THERE!r} for that of library_on, "
+                    f"not {value!r}"
+                )
         case "theme":
             from .screen import looks  # which loads Textual
 

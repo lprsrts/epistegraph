@@ -1,6 +1,6 @@
 [project]
 name = "epistegraph"
-version = "0.1.0"
+version = "0.2.0"
 description = "Find the passages in your own books, papers and notes that a question rests on."
 readme = "README.md"
 license = "MIT"

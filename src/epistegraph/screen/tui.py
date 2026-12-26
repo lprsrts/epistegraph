@@ -7,6 +7,7 @@ composer opens the commands, and their pickers stand between the search and the 
 """
 
 import re
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -35,15 +36,17 @@ from textual.widgets.option_list import Option
 from textual.widgets.selection_list import Selection
 
 from .. import config, system
+from ..models import jobs, manage, setup
 from ..search.backward import Beside, Node, Search
 from ..search.compute import Computation, Unreadable
 from ..search.desk import at_desk
+from ..sources import sending
 from ..sources.passage import Place
 from ..wording import why_failed
 from . import looks
 from .commands import Commands
 from .originals import Original, Originals, can_show
-from .picker import Choice, Picker, closest
+from .picker import Choice, Line, Picker, closest, laid_out
 
 _NARROW = 90  # columns of a window in which the graph moves less to the right
 _WIDE = 104  # columns of text, which stand in the middle of a wider window
@@ -120,10 +123,21 @@ class Job:
             self.stopped = True
             system.interrupt(self.process)  # the reader of a PDF file ends too
 
+    def leave(self) -> None:
+        """End it with the screen. A reading on the other computer goes on."""
+        if self.ended is None and any(line.endswith(sending.GOES_ON) for line in self.lines):
+            self.process.kill()  # so that it cannot tell the other computer to stop
+        else:
+            self.stop()
+
 
 def _short(text: str, most: int = 160) -> str:
     text = " ".join(text.split())
     return text if len(text) <= most else text[:most].rsplit(" ", 1)[0] + " …"
+
+
+def _spinner() -> str:
+    return "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"[int(time.monotonic() * 5) % 10]
 
 
 def _is_plain(text: str) -> bool:
@@ -223,7 +237,7 @@ class Tui(App[None]):
     #steps { height: auto; padding: 0 2; margin-top: 1; }
     #picker { height: auto; border: round $line; padding: 0 1; }
     #picker OptionList, #picker SelectionList, #picker Files {
-        height: auto; max-height: 40vh; border: none; padding: 0; background: transparent;
+        border: none; padding: 0; background: transparent;
         text-wrap: nowrap; text-overflow: ellipsis; scrollbar-size-vertical: 1;
         scrollbar-background: $background; scrollbar-background-hover: $background;
         scrollbar-color: $line; scrollbar-color-hover: $soft; scrollbar-color-active: $primary;
@@ -231,12 +245,12 @@ class Tui(App[None]):
     #picker .option-list--option-highlighted {
         color: $foreground; background: $chosen; text-style: none;
     }
-    #picker Files { height: 40vh; }
     #picker SelectionList > .selection-list--button { color: $surface; background: $surface; }
     #picker SelectionList > .selection-list--button-highlighted {
         color: $surface; background: $surface;
     }
     #title { text-style: bold; }
+    #whole { height: auto; min-height: 2; max-height: 6; color: $soft; margin-top: 1; }
     #hint { color: $soft; }
     #state { height: auto; padding: 0 2; margin-top: 1; color: $soft; }
     #line {
@@ -262,7 +276,8 @@ class Tui(App[None]):
 
     def __init__(self, person: str) -> None:
         self._look = looks.Look.of(looks.NIGHT)  # needed for the first CSS
-        self._dark = looks.is_dark()  # the terminal
+        self._terminal = looks.ask_terminal()
+        self._dark = self._terminal.is_dark
         super().__init__()
         for some in looks.THEMES.values():
             self.register_theme(some)
@@ -273,7 +288,7 @@ class Tui(App[None]):
         self.job: Job | None = None  # the last work on the sources
         self._opened: set[tuple[int, ...]] = set()
         self._rows: list[Row] = []
-        self._width = _WIDE  # of the window
+        self._width, self._height = _WIDE, 40  # of the window
         self._resized: Timer | None = None  # runs while the size of the window changes
         self._listed: list[tuple[Row | None, RenderableType, int]] = []  # the earlier searches
         self._work = 0  # the number of the last work; one with another number is not wanted
@@ -289,6 +304,8 @@ class Tui(App[None]):
         self._doing: tuple[str, float] | None = None  # the computing that runs, and since when
         self._picker: Picker | None = None
         self._shown: list[Choice] = []  # the choices in the list
+        self._lines: list[Line] = []  # and how they are drawn
+        self._asked = 0.0  # when the picker came
         self._draft = ""  # what was in the composer before the picker
         self._said = self._said_before = ""  # the line above the composer, now and before it
         self._servers: list[tuple[str, str]] = []  # each with what is wrong, none before the look
@@ -331,11 +348,16 @@ class Tui(App[None]):
         self._at_desk = at_desk(self.settings, self._person)
         self.desk = self._at_desk.__enter__()
         if self.settings.has_library:
-            self.desk.remember()
+            try:
+                self.desk.remember()
+            except (OSError, ValueError, sqlite3.Error):
+                pass  # the list of searches says why, and the screen can repair it
         self._forget_originals()
-        if can_show():
+        if can_show(self._terminal.name):
             some = self.settings
-            self._originals = Originals(some.map, some.sources, some.reader)
+            self._originals = Originals(
+                some.map, some.sources, some.reader, self.desk.there, self._terminal.cell
+            )
 
     def _forget_originals(self) -> None:
         if self._originals:
@@ -350,6 +372,7 @@ class Tui(App[None]):
                 yield OptionList(id="choices")
                 yield SelectionList(id="ticks")
                 yield Files("~")
+                yield Static(id="whole", markup=False)
                 yield Static(id="hint", markup=False)
             yield Static(id="state", markup=False)
             # Without `select_on_focus`, which would let the second letter replace the first.
@@ -368,11 +391,17 @@ class Tui(App[None]):
         self.set_interval(0.2, self._show_steps)
         self.show_bar()
         self.later(self.look_at_servers)
+        self.later(lambda: setup.lacks(self.settings), self._welcome)
+
+    def _welcome(self, lacks: list[jobs.Job]) -> None:
+        """Offer the setup on the first start, unless the person is doing something already."""
+        if lacks and self._picker is None and not self.query_one(Composer).value:
+            self._commands.setup()
 
     def on_unmount(self) -> None:
         self._work += 1  # so that work does not go on
         if self.job:
-            self.job.stop()
+            self.job.leave()
         self._forget_originals()
         self._send(looks.TELL_NO_MORE)
         self._at_desk.__exit__(None, None, None)
@@ -422,7 +451,7 @@ class Tui(App[None]):
         if self._picker is None:
             self._said_before = self._said
             self._draft = "" if composer.value.startswith("/") else composer.value
-        self._picker = picker
+        self._picker, self._asked = picker, time.monotonic()
         composer.password = picker.secret
         composer.value = picker.start
         composer.cursor_position = len(picker.start)
@@ -447,8 +476,10 @@ class Tui(App[None]):
         composer.focus()
         self.refresh_picker()
 
-    def refresh_picker(self, picker: Picker | None = None) -> None:
-        """Show the choices for what is typed. A picker that is not there any more is left out."""
+    def refresh_picker(self, picker: Picker | None = None, at: int = 0) -> None:
+        """Show the choices for what is typed, the one `at` marked. A picker that is not there any
+        more is left out.
+        """
         if picker is not None and picker is not self._picker:
             return
         text = self.query_one(Composer).value
@@ -470,8 +501,15 @@ class Tui(App[None]):
             if not picker.secret:
                 own = Choice(_Typed(typed.strip()), f"Use “{typed.strip()}”")
                 self._shown.insert(0 if picker.start else len(self._shown), own)
-        width = min(max((len(some.title) for some in self._shown), default=0), 64)
-        lines = [self._line(some, width, typed) for some in self._shown]
+        # The border, the padding and the scrollbar take 6, and a box to tick 4 more.
+        room = max(self._width - 2 * (self._side() - 1) - (10 if ticking else 6), 20)
+        most = max(min(int(self._height * 0.4), self._height - 19), 3)  # what is around it takes 19
+        self._lines = laid_out(self._shown, room, len(self._shown) if ticking else most)
+        # Textual counts every row of a list for what is around it, not only those that are seen.
+        rows = min(sum(len(line.rows) for line in self._lines), most)
+        choices.styles.height = ticks.styles.height = rows
+        self.query_one(Files).styles.height = most
+        lines = [self._line(some, typed) for some in self._lines]
         if ticking:
             at = ticks.highlighted
             ticks.clear_options()
@@ -483,22 +521,39 @@ class Tui(App[None]):
         else:
             choices.clear_options()
             choices.add_options(lines)
-            choices.highlighted = 0 if lines else None
+            choices.highlighted = min(at, len(lines) - 1) if lines else None
         self.query_one("#title", Static).update(picker.title)
         self.query_one("#hint", Static).update(self._hint(picker))
+        self._show_whole()
 
-    def _line(self, some: Choice, width: int, typed: str) -> Content:
-        title = Content(some.title)
-        if typed.strip("/ ") and "[" not in some.title:  # which would be read as markup
-            title = Matcher(
-                typed.strip().removeprefix("/"), match_style="bold underline"
-            ).highlight(some.title)
-        space = " " * max(width - len(some.title), 0)
-        return Content.assemble(title, space, "  ", (some.detail, "$soft"))
+    def _line(self, line: Line, typed: str) -> Content:
+        rows = []
+        for title, detail in line.rows:
+            shown = Content(title)
+            if typed.strip("/ ") and "[" not in title:  # which would be read as markup
+                shown = Matcher(
+                    typed.strip().removeprefix("/"), match_style="bold underline"
+                ).highlight(title)
+            rows.append(Content.assemble(shown, "  ", (detail, "$soft")) if detail else shown)
+        return Content("\n").join(rows)
+
+    def _show_whole(self) -> None:
+        """Show the marked choice below the list when its line is cut."""
+        whole, choices = self.query_one("#whole", Static), self._list()
+        some = any(line.is_cut for line in self._lines)
+        whole.display = self._shown != [] and some and not (self._picker and self._picker.files)
+        at = choices.highlighted if choices is not None else None
+        if not whole.display or at is None or at >= len(self._lines):
+            whole.update("")
+            return
+        chosen = self._shown[at]
+        text = f"{chosen.title.strip()}\n{chosen.detail}".strip()
+        whole.update(text if self._lines[at].is_cut else "")
 
     def _hint(self, picker: Picker) -> str:
         if picker.loading:
-            return picker.loading
+            spent = time.monotonic() - self._asked
+            return f"{_spinner()} {picker.loading}" + (f" {spent:.0f} s" if spent > 3 else "")
         back = "Escape goes back" if picker.back else "Escape closes"
         if picker.files:
             return f"Space opens a folder · Enter takes it · type to give the path · {back}"
@@ -617,6 +672,8 @@ class Tui(App[None]):
         asked = [line for line in job.lines if line.endswith(_AGREE)]
         if args[0] == "models" and not asked:
             self.reopen()  # the settings can have changed
+        if self.desk.there:
+            self.desk.there.forget()
         self.show_bar()
         last = job.lines[-1] if job.lines else ""
         self.say(f"{job.title}: {job.state()}. {last}  (/status has every line)")
@@ -634,6 +691,8 @@ class Tui(App[None]):
             self.show_bar()
 
     def open_file(self, file: Path) -> None:
+        self.say(f"Opening {file.name} …")
+
         def work() -> str:
             system.open_file(file)
             return f"Opened {file.name}."
@@ -654,18 +713,25 @@ class Tui(App[None]):
             model.partition(":")[2] if model else "no model, /model",
             "" if model else look.bad,
         )
+        told = False
         for name, trouble in self._servers or [("servers", None)]:
             if trouble is None:
                 bar.append(" · looking at the servers …")
             elif trouble:
-                bar.append(f" · {name} does not work, /models", style=look.bad)
+                job = {"search": jobs.SEARCH, "reranker": jobs.RERANK}.get(name)
+                new = job is not None and not manage.is_chosen(self.settings, job)
+                if not new:
+                    bar.append(f" · {name} does not work, /models", style=look.bad)
+                elif not told:  # once for both
+                    bar.append(" · not set up, /setup", style=look.bad)
+                    told = True
             else:
                 bar.append(" · ")
                 bar.append("●", style=look.good)
                 bar.append(f" {name}")
         if self._originals is None:
-            bar.append("\nThis terminal cannot show formulas as printed. ", style=look.gap)
-            bar.append("Ghostty and kitty can, outside tmux.", style=look.gap)
+            bar.append("\nFormulas are plain text here. ", style=look.gap)
+            bar.append("Ghostty and kitty show them as printed.", style=look.gap)
         self.query_one("#bar", Static).update(bar)
 
     def _show_steps(self) -> None:
@@ -674,8 +740,10 @@ class Tui(App[None]):
         if not self.query("#steps"):  # the screen is being closed
             return
         now = time.monotonic()
+        if self._picker and self._picker.loading:
+            self.query_one("#hint", Static).update(self._hint(self._picker))
         table = Table.grid(padding=(0, 2, 0, 0))
-        spinner = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"[int(now * 5) % 10]
+        spinner = _spinner()
         steps = self.search.steps if self._working and self.search else []
         for step in steps:
             table.add_row(
@@ -699,16 +767,18 @@ class Tui(App[None]):
             )
         running = self.job is not None and self.job.ended is None
         if running:
-            last = self.job.lines[-1] if self.job.lines else ""
             table.add_row(
                 Text(spinner, look.question),
-                Text(self.job.title, no_wrap=True, overflow="ellipsis"),
+                Text(self.job.title),
                 Text(_time(now - self.job.began), look.soft),
-                Text(last, look.soft, no_wrap=True, overflow="ellipsis"),
+                Text("/stop stops it", look.soft),
             )
         panel = self.query_one("#steps", Static)
         if panel.display or steps or running or self._doing:
-            panel.update(table)
+            # Its last line stands below, so that it has the whole width.
+            last = self.job.lines[-1] if running and self.job.lines else ""
+            below = [Padding(Text(last, look.soft), (0, 0, 0, 3))] if last else []
+            panel.update(Group(table, *below))
         panel.display = bool(steps or running or self._doing)
 
     # What the keys do.
@@ -1002,7 +1072,9 @@ class Tui(App[None]):
     def on_option_list_option_highlighted(self, event: OptionList.OptionHighlighted) -> None:
         if event.option_list.id is None:
             self._tell_line()
-        elif self._picker and self._picker.seen and event.option_index < len(self._shown):
+            return
+        self._show_whole()
+        if self._picker and self._picker.seen and event.option_index < len(self._shown):
             self._picker.seen(self._shown[event.option_index].value)
 
     def on_descendant_focus(self) -> None:
@@ -1266,7 +1338,9 @@ class Tui(App[None]):
         try:
             kept = self.desk.kept()
         except Exception as error:
-            self.say(why_failed(error))
+            unfinished = setup.is_unfinished(self.settings)
+            later = "What you added cannot be searched yet. /setup does the rest."
+            self.say(later if unfinished else why_failed(error))
             return
         lines = []
         for some in kept:
@@ -1325,12 +1399,18 @@ class Tui(App[None]):
             self._driver.write(signs)
             self._driver.flush()
 
+    def _side(self) -> int:
+        """The columns left and right of the text, which stands in the middle of a wide window."""
+        return max((self._width - _WIDE - 2) // 2, 1)
+
     def on_resize(self, event: events.Resize) -> None:
-        self._width = event.size.width  # `self.size` still has the one before
-        side = max((self._width - _WIDE - 2) // 2, 1)
+        self._width, self._height = event.size  # `self.size` still has the one before
+        side = self._side()
         self.query_one(Graph).styles.padding = (1, side, 0, side)
         self.query_one("#foot").styles.padding = (0, side - 1)
         self._tell_line()
+        if (choices := self._list()) is not None:
+            self.refresh_picker(at=choices.highlighted or 0)
         if self._resized:
             self._resized.stop()
         self._resized = self.set_timer(0.2, self._show_originals)  # once, when the size stays

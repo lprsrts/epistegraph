@@ -12,7 +12,7 @@ from .jobs import Job, Server
 def attempt(job: Job, server: Server) -> None:
     """Try a server. Returns nothing, or raises with the reason."""
     if job is jobs.SEARCH:
-        embedding.many(["a"], url=server.url, model=server.model, key=server.key)
+        embedding.many(["a"], url=server.url, model=server.model, key=server.key, patient=False)
     elif job is jobs.RERANK:
         rerank.scores("a", ["a"], server)
     else:  # only whether it is there: looking at a picture would take seconds

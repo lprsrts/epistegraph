@@ -365,6 +365,12 @@ def _get(db: sqlite3.Connection, ids: Sequence[int]) -> list[Figure]:
     return found
 
 
+def add_to(figure: Figure, sources: int) -> Figure:
+    """The figure with this added to its number and to that of its source."""
+    place = replace(figure.place, page=figure.place.page + sources * source.PAGES)
+    return replace(figure, id=figure.id + sources, place=place)
+
+
 def look(prompt: str, picture: str, server: "Server") -> str:
     """Ask the model about a picture. Raises NoAnswer."""
     content = [

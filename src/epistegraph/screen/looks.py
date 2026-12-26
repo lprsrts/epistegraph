@@ -141,32 +141,48 @@ class Look:
         )
 
 
-def is_dark() -> bool:
-    """Ask the terminal whether its background is dark. One that does not say counts as dark.
+@dataclass(frozen=True, slots=True)
+class Terminal:
+    """What the terminal says about itself.
 
-    This reads from the terminal, so it must be asked before the screen starts.
+    `is_dark`: whether its background is, also when it does not say. `name`: such as "ghostty
+    1.2.3", or "". It is right through ssh and in a container too, where the environment is not
+    that of the terminal. `cell`: the width and the height of a sign in pixels, when it says so.
     """
+
+    is_dark: bool = True
+    name: str = ""
+    cell: tuple[int, int] | None = None
+
+
+def ask_terminal() -> Terminal:
+    """Ask the terminal about itself. This reads from it, so it must be before the screen starts."""
     try:
         import termios  # not on Windows
         import tty
         from select import select
     except ImportError:
-        return True
+        return Terminal()
     if not (sys.stdin.isatty() and sys.stdout.isatty()):
-        return True
+        return Terminal()
     file, answer = sys.stdin.fileno(), b""
     before = termios.tcgetattr(file)
     try:
         tty.setcbreak(file)
-        # Every terminal answers the second question, so nobody waits for one that knows only that.
-        os.write(sys.stdout.fileno(), b"\x1b]11;?\x1b\\\x1b[c")
+        # Every terminal answers the last question, so nobody waits for one that knows only that.
+        os.write(sys.stdout.fileno(), b"\x1b]11;?\x1b\\\x1b[>0q\x1b[16t\x1b[c")
         while not re.search(rb"\x1b\[\?[\d;]*c", answer) and select([file], [], [], 0.5)[0]:
             answer += os.read(file, 256)
     except OSError:
-        return True
+        return Terminal()
     finally:
         termios.tcsetattr(file, termios.TCSAFLUSH, before)
-    if not (found := re.search(rb"rgb:([\da-f]+)/([\da-f]+)/([\da-f]+)", answer, re.I)):
-        return True
-    red, green, blue = (int(part, 16) / (16 ** len(part) - 1) for part in found.groups())
-    return 0.299 * red + 0.587 * green + 0.114 * blue < 0.5
+    dark, name, cell = True, "", None
+    if found := re.search(rb"rgb:([\da-f]+)/([\da-f]+)/([\da-f]+)", answer, re.I):
+        red, green, blue = (int(part, 16) / (16 ** len(part) - 1) for part in found.groups())
+        dark = 0.299 * red + 0.587 * green + 0.114 * blue < 0.5
+    if found := re.search(rb"\x1bP>\|([^\x1b\x07]*)", answer):
+        name = found[1].decode("utf-8", "replace")
+    if (found := re.search(rb"\x1b\[6;(\d+);(\d+)t", answer)) and int(found[1]) and int(found[2]):
+        cell = int(found[2]), int(found[1])
+    return Terminal(dark, name, cell)
