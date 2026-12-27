@@ -11,6 +11,33 @@ Ask why a motor turns, and you get the passage that says it, then the passage wi
 
 A language model picks and connects the passages. Nothing it writes about them is shown including answers, summaries, explanations. You can write down your own reasoning, and Epistegraph puts your sources beside it. It does not tell you whether you are right or wrong.
 
+<table>
+<tr>
+<td width="50%">
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="https://epistegraph.com/images/screen-reading-black.png">
+  <img src="https://epistegraph.com/images/screen-reading-white.png" alt="A passage with a bar beside it. Above it, in pale, stands the passage that led there, and below it the one that its marked words lead to">
+</picture>
+
+</td>
+<td width="50%">
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="https://epistegraph.com/images/screen-tree-black.png">
+  <img src="https://epistegraph.com/images/screen-tree-white.png" alt="The question, the passages below it, and the phrases that lead from one passage to the next, as lines that fold">
+</picture>
+
+</td>
+</tr>
+<tr>
+<td><b>Reading.</b> The text you read has a bar beside it. Above is what you came through, below what its marked words lead to.</td>
+<td><b>The whole tree.</b> Ctrl+T shows everything you asked and found, with your place in it.</td>
+</tr>
+</table>
+
+The passages are from [Basic Analysis I](https://www.jirka.org/ra/) by Jiří Lebl, [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/), as are the pictures of them.
+
 ## Start
 
 You need [uv](https://docs.astral.sh/uv/) and a terminal:
