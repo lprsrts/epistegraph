@@ -352,6 +352,16 @@ def get(file: Path, ids: Sequence[int]) -> list[Figure]:
         return _get(db, ids)
 
 
+def spots(file: Path, ids: Sequence[int]) -> dict[int, tuple[int, int, str]]:
+    """Where figures stand: the source, the position of the block, and when the source was read."""
+    if not file.is_file():
+        return {}
+    sql = "SELECT source, n, read FROM figure JOIN done USING (source) WHERE id = ?"
+    with _open(file) as db:
+        rows = {id: db.execute(sql, (id,)).fetchone() for id in ids}
+    return {id: (row[0], row[1], row[2].removesuffix(" begun")) for id, row in rows.items() if row}
+
+
 def _get(db: sqlite3.Connection, ids: Sequence[int]) -> list[Figure]:
     found = []
     for id in ids:

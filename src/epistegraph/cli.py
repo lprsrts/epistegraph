@@ -74,7 +74,8 @@ def ask(
     """Search for one question and print the passages it rests on.
 
     `after` is the number of the search that it is asked about, `node` that of a passage in it, as
-    `show` prints it, and `library` names the library to search in.
+    `show` prints it, and `library` names the library to search in. After Ctrl+C what was found
+    until then is printed.
     """
     if node is not None and after is None:
         raise ValueError("--on needs --after, the search with that passage")
@@ -88,12 +89,22 @@ def ask(
             with Store(settings.state, settings.map.stem) as store:
                 desk.library = libraries.named(store, library)
 
+        begun: list[Search] = []
+
         def report(search: Search, line: str) -> None:
+            begun[:] = [search]
             if line:
                 print(line, file=sys.stderr)
 
         on = None if after is None else desk.load(after)
-        search = desk.ask(question, report, on, passage_of(on, node) if node is not None else None)
+        about = passage_of(on, node) if node is not None else None
+        try:
+            search = desk.ask(question, report, on, about)
+        except KeyboardInterrupt:
+            if not (begun and begun[0].found):
+                raise
+            search = begun[0]
+            print("\nStopped. This was found until then, and is kept.", file=sys.stderr)
     print_search(search, as_json)
 
 
@@ -172,7 +183,7 @@ def print_search(search: Search, as_json: bool) -> None:
     path = search.path()
     if as_json:
         whole = asdict(search)
-        del whole["steps"], whole["most"]
+        del whole["steps"]
         for some in whole["figures"]:
             del some["said"]  # what a model wrote is not shown
         for need in (need for node in whole["nodes"] for need in node["needs"]):

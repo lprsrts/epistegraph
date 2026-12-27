@@ -15,6 +15,7 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from functools import partial
+from itertools import batched
 from pathlib import Path
 from typing import Any, ClassVar
 
@@ -45,13 +46,15 @@ from ..sources.passage import Place
 from ..wording import why_failed
 from . import looks
 from .commands import Commands
-from .originals import Original, Originals, can_show
+from .originals import Original, Originals, Sized, can_show
 from .picker import Choice, Line, Picker, closest, laid_out
 
 # The layout follows the window. All of its width is used.
 _NARROW = 90  # columns of a window in which each depth moves less to the right
 _BESIDE = 110  # columns of text from which a passage stands beside the words that it speaks to
 _SHORT = 30  # rows of a window in which no row is left empty
+_STEPS = 6  # of the running search that are shown, the last ones
+_FIGURE = 44  # columns of a figure at least, when more than one stand side by side
 _PRINTED = 120  # columns of a printed passage at most, which is wider than a page is printed
 _ASK = "Ask in plain words, or type / for the commands"
 _PROGRAM = """
@@ -88,14 +91,13 @@ class Row:
 
     `path` leads to a passage, or ends with the phrase of the line. Whatever stands beside a
     reasoning is such a passage too, so that all keys work on it at any depth. `search` is the
-    number of a search that the line opens instead, `place` one in a source, with its `title`, and
-    `line` one to compute.
+    number of a search that the line opens instead, `figures` are the numbers of those that stand
+    side by side in it, and `line` is one to compute.
     """
 
     path: Way = ()
     search: int | None = None
-    place: Place | None = None
-    title: str = ""
+    figures: tuple[int, ...] = ()
     line: str = ""
 
     @property
@@ -177,6 +179,11 @@ class Graph(OptionList):
         Binding("ctrl+k", "app.know"),
         Binding("escape", "app.compose_question"),
     ]
+
+    def on_click(self, event: events.Click) -> None:
+        """Choose the figure below the mouse, before the list opens the line."""
+        if (at := event.style.meta.get("option")) is not None:
+            self.app.choose_figure(at, event.x)
 
     def on_key(self, event: events.Key) -> None:
         if event.is_printable and event.character:
@@ -308,6 +315,7 @@ class Tui(App[None]):
         self._one_at_a_time = threading.Lock()  # for the pictures
         self.search: Search | None = None  # the one on the screen
         self.job: Job | None = None  # the last work on the sources
+        self._figure = 0  # the number of the chosen one, among those that stand side by side
         self._opened: set[Way] = set()
         self._told: set[int] = set()  # the passages whose branches the path shows already
         self._deep: set[tuple[Place, int]] = set()  # passages to show as printed, with the room
@@ -412,7 +420,12 @@ class Tui(App[None]):
         if can_show(self._terminal.name):
             some = self.settings
             self._originals = Originals(
-                some.map, some.sources, some.reader, self.desk.there, self._terminal.cell
+                some.map,
+                some.figures,
+                some.sources,
+                some.reader,
+                self.desk.there,
+                self._terminal.cell,
             )
 
     def _forget_originals(self) -> None:
@@ -801,7 +814,9 @@ class Tui(App[None]):
         table = Table.grid(padding=(0, 2, 0, 0))
         spinner = _spinner()
         steps = self.search.steps if self._working and self.search else []
-        for step in steps:
+        if len(steps) > _STEPS:  # a long search must leave room for what it found
+            table.add_row("", Text(f"{len(steps) - _STEPS} steps before", look.soft))
+        for step in steps[-_STEPS:]:
             table.add_row(
                 Text("✓", look.good) if step.ended else Text(spinner, look.question),
                 Text(step.text, look.soft if step.ended else ""),
@@ -810,7 +825,8 @@ class Tui(App[None]):
             )
         if steps:
             spent = _time(now - steps[0].began)
-            said = f"{self.search.calls} of at most {self.search.most} calls to the model"
+            calls = self.search.calls
+            said = f"{calls} {'call' if calls == 1 else 'calls'} to the model"
             table.add_row("", Text(said), Text(spent), Text("Escape stops", look.soft))
         if self._doing:
             what, began = self._doing
@@ -957,8 +973,13 @@ class Tui(App[None]):
         self.action_turn()
 
     def action_open(self) -> None:
-        """Open the chosen passage, or look for what the chosen phrase stands for."""
+        """Open the chosen passage, or look for what the chosen phrase stands for. Among figures
+        go to the next one.
+        """
         row, search = self._row(), self.search
+        if row and row.figures:
+            self._step_figure(row, 1)
+            return
         if row is None or not (row.path or row.search):
             return
         if row.search is not None:
@@ -983,7 +1004,12 @@ class Tui(App[None]):
             self._begin(lambda report: self.desk.grow(search, row.node, need, report))
 
     def action_close(self) -> None:
-        """Close the chosen passage, or go to the line above it."""
+        """Close the chosen passage, or go to the line above it. Among figures go to the one
+        before.
+        """
+        if (row := self._row()) and row.figures:
+            self._step_figure(row, -1)
+            return
         if (row := self._row()) is None or not row.path or self._as_path:
             return
         if row.path in self._opened:
@@ -994,6 +1020,24 @@ class Tui(App[None]):
             while Row(above) not in self._rows and len(above) > 1:
                 above = above[:-1]
             self.query_one(Graph).highlighted = self._rows.index(Row(above))
+
+    def _figure_of(self, row: Row) -> int:
+        """The number of the chosen figure of a line."""
+        return self._figure if self._figure in row.figures else row.figures[0]
+
+    def _step_figure(self, row: Row, step: int) -> None:
+        at = row.figures.index(self._figure_of(row)) + step
+        if 0 <= at < len(row.figures):
+            self._figure = row.figures[at]
+            self._show()
+
+    def choose_figure(self, at: int, x: int) -> None:
+        """Choose the figure that stands in the column `x` of a line."""
+        if at < len(self._rows) and (row := self._rows[at]).figures:
+            _, wide = self._figure_room()
+            place = max(x - 2, 0) // (wide + 3)  # after the room at the left edge
+            self._figure = row.figures[min(place, len(row.figures) - 1)]
+            self._show()
 
     def action_know(self) -> None:
         if (row := self._row()) is None or not row.path:
@@ -1167,8 +1211,9 @@ class Tui(App[None]):
         if row.search is not None:
             above = self.search and any(number == row.search for number, _ in self.search.thread)
             return [("Enter", "go back to it" if above else "open it", ""), *away]
-        if row.place is not None:
-            return [("Enter", "open the page", ""), *away]
+        if row.figures:
+            step = [("← →", "other figure", "")] if len(row.figures) > 1 else []
+            return [("Enter", "open the page", ""), *step, *away]
         if row.line:
             return [("Enter", "change it and compute again", ""), *away]
         if not row.path:
@@ -1198,8 +1243,10 @@ class Tui(App[None]):
         if row.search is not None:
             self.load(row.search)
             return
-        if row.place is not None:
-            self._open_at(row.place, row.title)
+        if row.figures:
+            chosen = self._figure_of(row)
+            figure = next(some for some in self.search.figures if some.id == chosen)
+            self._open_at(figure.place, figure.title)
             return
         if row.line:
             self.start_sum()
@@ -1438,24 +1485,35 @@ class Tui(App[None]):
         if search:
             places = [(node.place, room) for node in search.nodes if node.place and not node.gone]
             places += self._deep
+        figures = [self._sized(figure.id) for figure in search.figures] if search else []
         formulas = []
         for some in self._computations():
             formulas += [some.shown.asked_latex, some.shown.latex]
-        if not places and not any(formulas):
+        if not places and not figures and not any(formulas):
             return
         self.run_worker(
-            partial(self._make_originals, places, formulas, room, self._look.ink),
+            partial(self._make_originals, places, figures, formulas, room, self._look.ink),
             thread=True,
             group="originals",
         )
 
     def _make_originals(
-        self, places: list[tuple[Place, int]], formulas: list[str], room: int, ink: str
+        self,
+        places: list[tuple[Place, int]],
+        figures: list[Sized],
+        formulas: list[str],
+        room: int,
+        ink: str,
     ) -> None:
-        with self._one_at_a_time:
-            new = self._originals.make(places, formulas, room, ink, self._send)
-        if new:
-            self.call_from_thread(self._show)
+        search = self.search
+        # The passages first, because there can be many figures.
+        for some in ((), *batched(figures, 4, strict=False)):
+            if self.search is not search or not self.is_running:
+                return
+            with self._one_at_a_time:
+                new = self._originals.make(places, some, formulas, room, ink, self._send)
+            if new:
+                self.call_from_thread(self._show)
 
     def _send(self, signs: str) -> None:
         """Write to the terminal what is not text."""
@@ -1759,14 +1817,43 @@ class Tui(App[None]):
             lines += self._below_lines(path, depth + 1)
         return lines
 
+    def _figure_room(self) -> tuple[int, int]:
+        """How many figures stand side by side, and the columns of each."""
+        room = self._text(0)
+        many = min(len(self.search.figures), (room + 3) // (_FIGURE + 3))
+        if many < 2 or not self._originals:
+            return 1, max(min(room, _PRINTED), 20)
+        return many, min((room + 3) // many - 3, _PRINTED)
+
+    def _sized(self, figure: int) -> Sized:
+        """A figure with the room for its picture. In steps, so that it is not made for each height
+        of the window, and with some rows left for the lines around it.
+        """
+        return figure, self._figure_room()[1], max((self._height - 12) // 8 * 8, 8)
+
     def _figure_lines(self) -> list[tuple[Row | None, RenderableType, int]]:
-        lines: list[tuple[Row | None, RenderableType, int]] = []
-        for figure in self.search.figures:
-            entry = Text(figure.title, style="bold")
-            if figure.caption:
-                entry.append(f"\n{figure.caption}", style=self._look.soft)
-            row = Row(place=figure.place, title=figure.title)
-            lines.append((row, self._marked("Figure", entry), 0))
+        """The figures that fit the question, as many side by side as there is room for."""
+        if not self.search.figures:
+            return []
+        lines: list[tuple[Row | None, RenderableType, int]] = [(None, self._section("Figures"), 0)]
+        many, wide = self._figure_room()
+        for some in batched(self.search.figures, many, strict=False):
+            row = Row(figures=tuple(figure.id for figure in some))
+            beside = Table.grid(padding=(0, 3, 0, 0))
+            shown = []
+            for figure in some:
+                beside.add_column(width=wide)
+                title = Text(figure.title, style="bold")
+                if len(some) > 1 and figure.id == self._figure_of(row):
+                    title = Text.assemble(("▸ ", self._look.node), title)
+                pieces: list[RenderableType] = [title]
+                if original := self._originals and self._originals.get(self._sized(figure.id)):
+                    pieces += [*self._gap(), original]
+                if figure.caption:
+                    pieces.append(Text(figure.caption, style=self._look.soft))
+                shown.append(Group(*pieces))
+            beside.add_row(*shown)
+            lines.append((row, beside, 0))
         return lines
 
     def _computations(self) -> list[Computation]:
@@ -1820,6 +1907,9 @@ class Tui(App[None]):
             ]
         )
         if any(row for row, _, _ in lines):
+            if before and before.figures:  # another number of them may stand side by side now
+                chosen = self._figure_of(before)
+                before = next((row for row in self._rows if chosen in row.figures), before)
             first = Row((0,)) if Row((0,)) in self._rows else self._rows[0]
             graph.highlighted = self._rows.index(before if before in self._rows else first)
 
@@ -1835,7 +1925,7 @@ class Tui(App[None]):
             r, i = row.path[-2]
             paired = i < len(self.search.reasonings[r].beside)
             below = int(paired and self._text(depth) >= _BESIDE)
-        elif row.line or row.place or (row.path and row.phrase is None and row.node):
+        elif row.line or row.figures or (row.path and row.phrase is None and row.node):
             above, below = int(depth < 1), int(depth < 3)
         elif row.phrase is not None and self.search.nodes[row.node].needs[row.phrase].links:
             above = int(depth < 2)

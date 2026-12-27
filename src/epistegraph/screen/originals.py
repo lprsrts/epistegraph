@@ -1,4 +1,4 @@
-"""Shows passages of PDF files as they are printed, with their formulas, in the terminal.
+"""Shows passages and figures of PDF files as they are printed, in the terminal.
 
 A terminal shows a picture where signs stand that name it: Unicode placeholders of the graphics
 protocol of kitty, https://sw.kovidgoyal.net/kitty/graphics-protocol. So a picture scrolls and is
@@ -52,7 +52,10 @@ def can_show(name: str = "") -> bool:
 
 @dataclass(frozen=True, slots=True)
 class Original:
-    """A picture of a passage, as something that Rich can print. `id` is its number there."""
+    """A picture of a passage or a figure, as something that Rich can print.
+
+    `id` is its number in the terminal.
+    """
 
     id: int
     columns: int
@@ -84,6 +87,10 @@ class Original:
         return f"\x1b_Ga=d,d=I,q=2,i={self.id}\x1b\\"
 
 
+# A figure: its number, and the most columns and rows that it may take.
+type Sized = tuple[int, int, int]
+
+
 class Originals:
     """The pictures of the passages on the screen. `python` can run `readers/crop.py`, and `there`
     is the library on another computer, which cuts out its own. `cell` is the
@@ -93,20 +100,22 @@ class Originals:
     def __init__(
         self,
         map: Path,
+        figures: Path,
         sources: Path,
         python: Path,
         there: far.Far | None,
         cell: tuple[int, int] | None = None,
     ) -> None:
         self._map, self._sources, self._python, self._far = map, sources, python, there
+        self._figures = figures
         self._cell = cell
         # A passage by its place and its room, a formula by its LaTeX.
-        self._made: dict[tuple[Place, int] | str, Original | None] = {}
+        self._made: dict[tuple[Place, int] | Sized | str, Original | None] = {}
         self._next = random.randrange(0x100000, 0xE00000)  # not the numbers of another program
         self._ink = ""
         self._columns = 0  # for the formulas
 
-    def get(self, some: tuple[Place, int] | str | None) -> Original | None:
+    def get(self, some: tuple[Place, int] | Sized | str | None) -> Original | None:
         return self._made.get(some) if some else None
 
     def drop(self) -> str:
@@ -118,13 +127,14 @@ class Originals:
     def make(
         self,
         places: Sequence[tuple[Place, int]],
+        figures: Sequence[Sized],
         formulas: Sequence[str],
         columns: int,
         ink: str,
         send: Callable[[str], None],
     ) -> bool:
-        """Cut out the passages and typeset the formulas in LaTeX that have no picture yet, and
-        return whether there are new ones.
+        """Cut out the passages and the figures, and typeset the formulas in LaTeX, that have no
+        picture yet. Return whether there are new ones.
 
         Each place comes with the columns that it has. `columns` is the room for a formula,
         `ink` the colour of the letters as "#rrggbb", and `send` writes to the terminal. A passage
@@ -146,6 +156,13 @@ class Originals:
                     send(made.sent())
                     new = True
                 self._made[place] = made
+        if left := [some for some in dict.fromkeys(figures) if some not in self._made]:
+            drawn = self._cut_figures(left, ink)
+            for figure in left:
+                if made := drawn.get(figure):
+                    send(made.sent())
+                    new = True
+                self._made[figure] = made
         if fresh := [some for some in dict.fromkeys(formulas) if some and some not in self._made]:
             cell = system.cell(self._cell)
             for some in fresh:
@@ -158,6 +175,18 @@ class Originals:
                 else:
                     self._made[some] = None
         return new
+
+    def _cut_figures(self, asked: list[Sized], ink: str) -> dict[Sized, Original]:
+        cell, cut = system.cell(self._cell), {}
+        if here := [some for some in asked if not far.is_far(some[0])]:
+            cut |= cuttings.cut_figures(here, self._figures, self._sources, self._python, cell, ink)
+        if self._far and (there := [some for some in asked if far.is_far(some[0])]):
+            cut |= self._far.cut_figures(there, cell, ink)
+        made = {}
+        for figure, (across, down, png) in cut.items():
+            made[figure] = Original(self._next, across, down, png)
+            self._next += 1
+        return made
 
     def _cut(self, places: list[tuple[Place, int]], ink: str) -> dict[tuple[Place, int], Original]:
         """Cut out passages of one source."""

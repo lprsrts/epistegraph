@@ -20,14 +20,13 @@ from ..sources.map import Map
 from ..sources.passage import Passage, Place
 from ..store import Store
 from . import compute, trail
-from .backward import CALLS_TO_GROW, Need, Node, Search, Searcher, Sentence
+from .backward import Need, Node, Search, Searcher, Sentence
 from .compute import Computation
 
 _CANDIDATES = 60  # passages that the reranker sorts anew
 _CAPTION = 1.0  # how much worse a caption or a footnote counts, because it says little alone
 _AROUND = (2, 5)  # passages before and after one, that belong to it
 _NAMED = 3  # passages with the number that a phrase names
-_FIGURES = 3  # that are shown for a question
 _FITS = 0.5  # the score of the reranker from which a figure is shown
 
 type Report = Callable[[Search, str], None]
@@ -100,7 +99,7 @@ class Desk:
     def _work_on(self, search: Search, report: Report, work: Callable[[Searcher], object]) -> None:
         with self._open() as (map, store):
             search.note, search.steps = "", []
-            worker = self._worker(map, store, report, CALLS_TO_GROW)
+            worker = self._worker(map, store, report)
             try:
                 work(worker)
             finally:
@@ -297,11 +296,9 @@ class Desk:
         for i in sorted(range(len(some)), key=lambda i: -scores[i]):
             if scores[i] >= _FITS:
                 best.setdefault(some[i].place, some[i])
-        return list(best.values())[:_FIGURES]
+        return list(best.values())
 
-    def _worker(
-        self, map: Joined, store: Store, report: Report, most: int | None = None
-    ) -> Searcher:
+    def _worker(self, map: Joined, store: Store, report: Report) -> Searcher:
         if self._ask is None:
             raise ValueError(
                 "no model is set. Set the one that should read with "
@@ -353,8 +350,7 @@ class Desk:
         def known(place: Place) -> bool:
             return trail.is_known(store, map, self._person, place)
 
-        limit = {} if most is None else {"most": most}
-        return Searcher(self._ask, find, around, known, report, keep, **limit)
+        return Searcher(self._ask, find, around, known, report, keep)
 
 
 def _tell_away(search: Search, map: Joined) -> None:

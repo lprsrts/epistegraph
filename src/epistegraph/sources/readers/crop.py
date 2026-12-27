@@ -13,6 +13,10 @@ that goes on in another column or on the next page has only the box of its begin
 is looked for by its letters. The answer is then the columns, the rows and the picture, with spaces
 between. It has only the letters, on nothing, so that it stands on the terminal like text.
 
+An object with "figure", the box of a figure, asks for it in the size of the text, with no more than
+the given columns and rows. A drawing on white paper loses the paper and gets the ink of the
+letters, and on a dark screen its colours are turned from dark to light. A photo stays as it is.
+
 It runs in the environment of Docling, which has the two packages that it needs.
 """
 
@@ -27,6 +31,8 @@ DOTS = 170  # for an inch
 EDGE = 0.012  # of the page, around the box
 GAP = 8  # points: what is further away does not belong to an equation
 LIKE = 12  # letters that find a place in a text
+PAPER = 235  # the light from which a dot is paper
+DRAWN = 0.5  # the part of a drawing that is paper at least
 
 
 def main() -> None:
@@ -36,6 +42,9 @@ def main() -> None:
     for line in sys.stdin:
         try:
             asked = json.loads(line)
+            if "figure" in asked:
+                print(*figure(file, **asked), flush=True)
+                continue
             if isinstance(asked, dict):
                 print(*passage(file, **asked), flush=True)
                 continue
@@ -187,6 +196,64 @@ def passage(file, page, boxes, line, cell, columns, ink):
     data = io.BytesIO()
     picture.save(data, "PNG")
     return across, down, base64.b64encode(data.getvalue()).decode()
+
+
+def figure(file, page, figure, line, cell, columns, rows, ink):
+    """Return the columns, the rows and the picture of a figure."""
+    from PIL import Image, ImageChops, ImageColor
+
+    wide, high = cell
+    sheet = file[page - 1]
+    width, height = sheet.get_size()
+    left, top, right, bottom = figure
+    edges = (left * width - 1, top * height - 1, right * width + 1, bottom * height + 1)
+    left, top, right, bottom = max(edges[0], 0), max(edges[1], 0), *edges[2:]
+    right, bottom = min(right, width), min(bottom, height)
+    # Pixels for a point.
+    scale = min(high / line, columns * wide / (right - left), rows * high / (bottom - top))
+    whole = sheet.render(scale=scale).to_pil().convert("RGB")
+    cut = whole.crop([round(edge * scale) for edge in (left, top, right, bottom)])
+    red, green, blue = cut.split()
+    darkest = ImageChops.darker(ImageChops.darker(red, green), blue)
+    paper = sum(darkest.histogram()[PAPER:]) / (cut.width * cut.height)
+    if paper < DRAWN:
+        shown = cut.convert("RGBA")
+    else:
+        letters = ImageColor.getrgb(ink)
+        light = sum(letters) > 3 * 127
+        lightest = ImageChops.lighter(ImageChops.lighter(red, green), blue)
+        there = ImageChops.invert(darkest)  # how much of a dot is not paper
+        parts = []
+        for part, most in zip((red, green, blue), letters, strict=True):
+            # The colour without the paper that shines through: 0 where the dot is darkest.
+            if light:  # black becomes white, and red stays red
+                part = ImageChops.add(
+                    ImageChops.invert(lightest), ImageChops.subtract(part, darkest)
+                )
+                parts.append(
+                    _divided(part, there).point([some * most // 255 for some in range(256)])
+                )
+            else:
+                pure = _divided(ImageChops.subtract(part, darkest), there)
+                parts.append(pure.point([most + some * (255 - most) // 255 for some in range(256)]))
+        shown = Image.merge("RGBA", (*parts, there))
+    across = min(math.ceil(cut.width / wide), columns)
+    down = min(math.ceil(cut.height / high), rows)
+    picture = Image.new("RGBA", (across * wide, down * high))
+    picture.paste(shown, (0, 0))
+    data = io.BytesIO()
+    picture.save(data, "PNG")
+    return across, down, base64.b64encode(data.getvalue()).decode()
+
+
+def _divided(part, whole):
+    """Return for each dot which part it is of the whole, 255 when it is all of it."""
+    from PIL import Image
+
+    pairs = zip(part.tobytes(), whole.tobytes(), strict=True)
+    return Image.frombytes(
+        "L", part.size, bytes(min(255 * a // b, 255) if b else 0 for a, b in pairs)
+    )
 
 
 if __name__ == "__main__":

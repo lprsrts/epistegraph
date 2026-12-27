@@ -38,7 +38,7 @@ from .source import PAGES, Card
 
 FAR = 1_000_000
 _PAGES = FAR * PAGES
-_SPEAKS = 2  # goes up when one side would not understand the other any more
+_SPEAKS = 3  # goes up when one side would not understand the other any more
 _WAIT = 90.0  # seconds for an answer
 _AGAIN = 30.0  # seconds until a computer that was not reached is tried again
 _PIECE = 2_000_000  # bytes of a file in one answer
@@ -111,6 +111,13 @@ def _answer(settings: config.Settings, map: Map | None, ask: str, **given: Any) 
             return [asdict(some) for some in found]
         case "figures_of":
             return [asdict(some) for some in figures.get(settings.figures, given["ids"])]
+        case "cut_figures":
+            asked, cell = [tuple(some) for some in given["asked"]], tuple(given["cell"])
+            some = settings
+            made = cuttings.cut_figures(
+                asked, some.figures, some.sources, some.reader, cell, given["ink"]
+            )
+            return [[*key, *cut] for key, cut in made.items()]
         case _ if map is None:
             return []
         case "near":
@@ -293,6 +300,17 @@ class Far:
             (_here(page, section, para), columns): tuple(some)
             for page, section, para, columns, *some in rows
         }
+
+    def cut_figures(
+        self, asked: Collection[tuple[int, int, int]], cell: tuple[int, int], ink: str
+    ) -> dict[tuple[int, int, int], cuttings.Cutting]:
+        """As `cuttings.cut_figures`. Nothing is cut out when no answer comes."""
+        numbers = [(id - FAR, columns, rows) for id, columns, rows in asked]
+        try:
+            made = self._ask("cut_figures", asked=numbers, cell=cell, ink=ink)
+        except Away:
+            return {}
+        return {(id + FAR, columns, rows): tuple(cut) for id, columns, rows, *cut in made}
 
     def position(self, place: Place, fetched: Path) -> link.Position:
         """Where a passage stands: in the file on this computer when it has it, and else in a copy

@@ -1,4 +1,4 @@
-"""Pictures of passages of PDF files as they are printed, cut out by `readers/crop.py`."""
+"""Pictures of passages and figures of PDF files, cut out by `readers/crop.py`."""
 
 import json
 import subprocess
@@ -6,7 +6,7 @@ from collections.abc import Sequence
 from functools import lru_cache
 from pathlib import Path
 
-from . import layout, link, source
+from . import figures, layout, link, source
 from .map import Map
 from .passage import Place
 
@@ -47,6 +47,43 @@ def cut(
             lines.append({"page": place.page % source.PAGES, "boxes": boxes, **form})
     made = zip(asked, _run(python, file, lines), strict=False)
     return {place: some for place, some in made if some}
+
+
+def cut_figures(
+    asked: Sequence[tuple[int, int, int]],
+    file: Path,
+    sources: Path,
+    python: Path,
+    cell: tuple[int, int],
+    ink: str,
+) -> dict[tuple[int, int, int], Cutting]:
+    """Cut out figures, each by its number with the most columns and rows that it may take.
+
+    `file` has the figures. One whose source is gone or was read anew is not in the result.
+    """
+    spots = figures.spots(file, [id for id, _, _ in asked])
+    waiting: dict[Path, list[tuple[tuple[int, int, int], dict]]] = {}
+    for some in dict.fromkeys(asked):
+        id, columns, rows = some
+        if id not in spots:
+            continue
+        number, n, read = spots[id]
+        try:
+            folder, card = link.source_of(Place(number * source.PAGES, "", 0), sources)
+            printed = source.printed(folder, card)
+            if not printed or card.read != read:
+                continue
+            block = _blocks(folder, card.read, False)[n]
+        except (OSError, ValueError, IndexError):
+            continue
+        form = {"line": _LINE, "cell": list(cell), "columns": columns, "rows": rows, "ink": ink}
+        line = {"page": block.page, "figure": block.box, **form}
+        waiting.setdefault(printed, []).append((some, line))
+    found = {}
+    for printed, some in waiting.items():
+        made = _run(python, printed, [line for _, line in some])
+        found |= {key: cut for (key, _), cut in zip(some, made, strict=False) if cut}
+    return found
 
 
 def _run(python: Path, file: Path, lines: list[dict]) -> list[Cutting | None]:

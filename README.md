@@ -106,8 +106,8 @@ flowchart TD
 
 - Code finds every quote again in its source, letter for letter. What is not there is thrown away.
 - A phrase that no passage explains stays in the graph, marked as not found. So you see where your sources end.
-- A question takes at most 8 calls to the reading model. One more phrase, or one reasoning of yours, takes at most 3.
-- Up to three figures that fit the question stand below the passages.
+- A search goes on until every phrase was looked up and nothing new turns up that the question needs. A broad question can take many calls to the reading model. Escape stops it, on the command line Ctrl+C, and what was found until then is kept.
+- The figures that fit the question are drawn below the passages, in the colours of the terminal.
 
 ## What it reads
 

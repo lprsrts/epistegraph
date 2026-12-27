@@ -21,10 +21,8 @@ from ..sources.libraries import Library
 from ..sources.passage import Passage, Place
 from .compute import Computation
 
-CALLS = 8  # calls to the model for one question, at most
-CALLS_TO_GROW = 3  # the same for one phrase, and for one reasoning of the person
-_ROUNDS = 2  # after the passages for the question itself
 _AT_ONCE = 6  # phrases that are looked up in one round
+_FAILED = 2  # rounds after each other without an answer that can be read end a search
 _FOR_QUESTION = 20  # passages
 _FOR_PHRASE = 7
 _FOR_REASONING = 5
@@ -344,7 +342,6 @@ class Search:
     computed: list[Computation] = field(default_factory=list)
     library: Library | None = None
     steps: list[Step] = field(default_factory=list)
-    most: int = 0
 
     def __post_init__(self) -> None:
         if not self.nodes:
@@ -464,7 +461,7 @@ class Searcher:
     `ask` sends one prompt to the model, `find` gives passages, `around` those that belong to one,
     and `known` says which ones the person knows. `report` is called with one line before each
     part of the work, and `keep` after each round, when the search has new passages. Both may
-    raise, and then the work ends there. `most` is the limit of calls.
+    raise, and then the work ends there. That is how a person stops it.
     """
 
     def __init__(
@@ -475,17 +472,16 @@ class Searcher:
         known: Known,
         report: Callable[[Search, str], None],
         keep: Callable[[Search], None],
-        most: int = CALLS,
     ) -> None:
         self._ask, self._find, self._around, self._known = ask, find, around, known
-        self._report, self._keep, self._most = report, keep, most
+        self._report, self._keep = report, keep
         self._lock = threading.Lock()
         self.calls = 0
         self._search: Search | None = None
 
     def begin(self, search: Search, text: str) -> None:
         """Note and report the next part of the work."""
-        self._search, search.most, search.calls = search, self._most, self.calls
+        self._search, search.calls = search, self.calls
         search.begin(text)
         self._report(search, f"{text} …")
 
@@ -536,21 +532,32 @@ class Searcher:
         )
 
     def run(self, search: Search) -> None:
-        """Find the passages for the question, and then those that they rest on."""
+        """Find the passages for the question, and then those that they rest on.
+
+        It goes on until every phrase was looked up, so until nothing new turns up that the question
+        needs. That comes to an end, since a phrase is looked up once and a passage is there once.
+        """
         self._choose(search)
-        for number in range(_ROUNDS):
+        missed: set[int] = set()  # the phrases for which the model gave no answer
+        failed = 0  # rounds after each other
+        while failed < _FAILED:
             waiting = [
                 (node, need)
                 for node, need in search.open()
-                if not need.looked and not search.nodes[node].known
-            ]
-            if not waiting or self._most - self.calls < 2:
+                if not (need.looked or search.nodes[node].known or id(need) in missed)
+            ][:_AT_ONCE]
+            if not waiting:
                 break
             try:
-                self.look(search, waiting[:_AT_ONCE])
+                self.look(search, waiting)
+                failed = 0
             except Unreadable as error:
-                _log.info("stopped after %s rounds: %s", number + 1, error)
-                break
+                _log.info("a round without an answer: %s", error)
+                missed |= {id(need) for _, need in waiting}
+                failed += 1
+        if missed:
+            said = f"The model gave no answer for {_many(len(missed), 'phrase')}."
+            search.note = " ".join(filter(None, (search.note, said)))
 
     def _choose(self, search: Search) -> None:
         """Choose the passages for the question itself."""
@@ -619,8 +626,6 @@ class Searcher:
             ]
 
         found = self._model(_FIND.format(goal=search.goal, phrases=listed), read)
-        for _, need in waiting:
-            need.looked = True
         choices = [
             (node, need, some)
             for (node, need), chosen in zip(waiting, found, strict=True)
@@ -628,6 +633,8 @@ class Searcher:
         ]
         search.tell(f"{len(choices)} chosen")
         self._connect(search, choices)
+        for _, need in waiting:
+            need.looked = True
         self._keep(search)
 
     def _chosen(
@@ -760,13 +767,11 @@ class Searcher:
 
     def _model[T](self, prompt: str, read: Callable[[dict[str, Any]], T]) -> T:
         """Ask the model and read its JSON. An answer that cannot be read is asked for once more,
-        when calls are left. Then the model is told what was wrong with it.
+        and the model is told what was wrong with it.
         """
         asked = prompt
         for again in (True, False):
             with self._lock:
-                if self.calls >= self._most:
-                    raise Unreadable(f"The limit of {self._most} calls is reached.")
                 self.calls += 1
                 if self._search is not None:
                     self._search.calls = self.calls
@@ -784,7 +789,7 @@ class Searcher:
                     )
                     raise Unreadable(f"The answer has another form: {error!r}") from error
             except Unreadable as error:
-                if not again or self.calls >= self._most:
+                if not again:
                     raise Unreadable("The model gave no answer that can be read.") from error
         raise AssertionError
 
