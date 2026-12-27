@@ -230,8 +230,9 @@ def test_a_page_of_which_only_a_part_is_seen(edges):
 
 def test_letters_of_the_next_line_are_not_in_the_picture():
     words = "a long line whose end is gypsy jumpy", "all of this"
-    file = pdf(write(50, 60, words[0]) + write(50, 68, words[1]))
-    boxes = [(box(50, 51, 300, 71), " ".join(words), None, False)]
+    # Close enough for the lines to overlap, and still two lines in the font that Linux takes.
+    file = pdf(write(50, 60, words[0]) + write(50, 69, words[1]))
+    boxes = [(box(50, 51, 300, 72), " ".join(words), None, False)]
     ink = cut(file, boxes, words[1])
     assert strongest(ink, (0, ink.height - 1), 50, 95) > 200
     assert strongest(ink, (0, ink.height - 1), 110, 290) < 110
