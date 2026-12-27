@@ -38,7 +38,7 @@ from .source import PAGES, Card
 
 FAR = 1_000_000
 _PAGES = FAR * PAGES
-_SPEAKS = 3  # goes up when one side would not understand the other any more
+_SPEAKS = 4  # goes up when one side would not understand the other any more
 _WAIT = 90.0  # seconds for an answer
 _AGAIN = 30.0  # seconds until a computer that was not reached is tried again
 _PIECE = 2_000_000  # bytes of a file in one answer
@@ -140,10 +140,13 @@ def _answer(settings: config.Settings, map: Map | None, ask: str, **given: Any) 
                 if card.id in known
             ]
         case "cut":
-            places = [(Place(*place), columns) for *place, columns in given["places"]]
+            asked = [
+                cuttings.Wanted(Place(*place), columns, quote)
+                for *place, columns, quote in given["places"]
+            ]
             cell, ink = tuple(given["cell"]), given["ink"]
-            made = cuttings.cut(places, settings.map, settings.sources, settings.reader, cell, ink)
-            return [[*_row(place), columns, *some] for (place, columns), some in made.items()]
+            made = cuttings.cut(asked, settings.map, settings.sources, settings.reader, cell, ink)
+            return [[*_row(it.place), it.columns, it.quote, *cut] for it, cut in made.items()]
     raise ValueError(f"the version of Epistegraph there does not know {ask!r}")
 
 
@@ -288,28 +291,22 @@ class Far:
         return _figures(self._ask("figures_of", ids=[id - FAR for id in ids]))
 
     def cut(
-        self, places: Collection[tuple[Place, int]], cell: tuple[int, int], ink: str
-    ) -> dict[tuple[Place, int], cuttings.Cutting]:
-        """As `cuttings.cut`. Nothing is cut out when no answer comes."""
-        asked = [[*_there(place), columns] for place, columns in places]
-        try:
-            rows = self._ask("cut", places=asked, cell=cell, ink=ink)
-        except Away:
-            return {}
+        self, asked: Collection[cuttings.Wanted], cell: tuple[int, int], ink: str
+    ) -> dict[cuttings.Wanted, cuttings.Cutting]:
+        """As `cuttings.cut`."""
+        places = [[*_there(some.place), some.columns, some.quote] for some in asked]
+        rows = self._ask("cut", places=places, cell=cell, ink=ink)
         return {
-            (_here(page, section, para), columns): tuple(some)
-            for page, section, para, columns, *some in rows
+            cuttings.Wanted(_here(page, section, para), columns, quote): tuple(cut)
+            for page, section, para, columns, quote, *cut in rows
         }
 
     def cut_figures(
         self, asked: Collection[tuple[int, int, int]], cell: tuple[int, int], ink: str
     ) -> dict[tuple[int, int, int], cuttings.Cutting]:
-        """As `cuttings.cut_figures`. Nothing is cut out when no answer comes."""
+        """As `cuttings.cut_figures`."""
         numbers = [(id - FAR, columns, rows) for id, columns, rows in asked]
-        try:
-            made = self._ask("cut_figures", asked=numbers, cell=cell, ink=ink)
-        except Away:
-            return {}
+        made = self._ask("cut_figures", asked=numbers, cell=cell, ink=ink)
         return {(id + FAR, columns, rows): tuple(cut) for id, columns, rows, *cut in made}
 
     def position(self, place: Place, fetched: Path) -> link.Position:

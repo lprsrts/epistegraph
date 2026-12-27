@@ -8,17 +8,18 @@ cut off like any text. Ghostty and kitty can do this.
 import os
 import random
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from rich.console import Console, ConsoleOptions, RenderResult
 from rich.measure import Measurement
 from rich.segment import Segment
 from rich.style import Style
+from rich.text import Text
 
 from .. import system
 from ..sources import cuttings, far, source
-from ..sources.passage import Place
+from ..sources.cuttings import Wanted
 from . import typeset
 
 _SIGN = "\U0010eeee"
@@ -52,22 +53,32 @@ def can_show(name: str = "") -> bool:
 
 @dataclass(frozen=True, slots=True)
 class Original:
-    """A picture of a passage or a figure, as something that Rich can print.
+    """A picture of a passage, a figure or a formula, as something that Rich can print.
 
-    `id` is its number in the terminal.
+    `id` is its number in the terminal, and `inside` says whether it can stand in a line of text.
     """
 
     id: int
     columns: int
     rows: int
     png: str
+    inside: bool = False
+
+    @property
+    def _style(self) -> Style:
+        return Style(color=f"#{self.id:06x}", underline=False)
+
+    def in_line(self) -> Text:
+        """The signs of the first row, to stand among words."""
+        return Text(self._signs(0, self.columns), self._style)
+
+    def _signs(self, row: int, columns: int) -> str:
+        return "".join(_SIGN + _NUMBERS[row] + _NUMBERS[column] for column in range(columns))
 
     def __rich_console__(self, console: Console, options: ConsoleOptions) -> RenderResult:
-        style = Style(color=f"#{self.id:06x}")
         wide = min(self.columns, options.max_width)
         for row in range(self.rows):
-            signs = "".join(_SIGN + _NUMBERS[row] + _NUMBERS[column] for column in range(wide))
-            yield Segment(signs, style)
+            yield Segment(self._signs(row, wide), self._style)
             yield Segment.line()
 
     def __rich_measure__(self, console: Console, options: ConsoleOptions) -> Measurement:
@@ -91,6 +102,21 @@ class Original:
 type Sized = tuple[int, int, int]
 
 
+@dataclass(frozen=True, slots=True)
+class Formula:
+    """A formula of a passage in LaTeX, with the columns that it has. With `inside` it stands in a
+    line of the text when it is not too tall.
+    """
+
+    latex: str
+    columns: int
+    inside: bool = False
+
+
+# What has a picture: a passage or a quote, a figure, a formula, or a computed one by its LaTeX.
+type Key = Wanted | Sized | Formula | str
+
+
 class Originals:
     """The pictures of the passages on the screen. `python` can run `readers/crop.py`, and `there`
     is the library on another computer, which cuts out its own. `cell` is the
@@ -109,13 +135,12 @@ class Originals:
         self._map, self._sources, self._python, self._far = map, sources, python, there
         self._figures = figures
         self._cell = cell
-        # A passage by its place and its room, a formula by its LaTeX.
-        self._made: dict[tuple[Place, int] | Sized | str, Original | None] = {}
+        self._made: dict[Key, Original | None] = {}
         self._next = random.randrange(0x100000, 0xE00000)  # not the numbers of another program
         self._ink = ""
         self._columns = 0  # for the formulas
 
-    def get(self, some: tuple[Place, int] | Sized | str | None) -> Original | None:
+    def get(self, some: Key | None) -> Original | None:
         return self._made.get(some) if some else None
 
     def drop(self) -> str:
@@ -126,9 +151,9 @@ class Originals:
 
     def make(
         self,
-        places: Sequence[tuple[Place, int]],
+        passages: Sequence[Wanted],
         figures: Sequence[Sized],
-        formulas: Sequence[str],
+        formulas: Sequence[Formula | str],
         columns: int,
         ink: str,
         send: Callable[[str], None],
@@ -136,39 +161,55 @@ class Originals:
         """Cut out the passages and the figures, and typeset the formulas in LaTeX, that have no
         picture yet. Return whether there are new ones.
 
-        Each place comes with the columns that it has. `columns` is the room for a formula,
+        `columns` is the room for a computed formula,
         `ink` the colour of the letters as "#rrggbb", and `send` writes to the terminal. A passage
-        that has no page, or whose file is gone, gets none.
+        that has no page, or whose file is gone, gets none. When the other computer does not answer,
+        its pictures are asked for again the next time.
         """
         columns = min(columns, len(_NUMBERS))
         if (self._columns, self._ink) != (columns, ink):
             send(self.drop())
             self._columns, self._ink = columns, ink
-        waiting: dict[int, list[tuple[Place, int]]] = {}
-        for some in dict.fromkeys(places):
+        waiting: dict[int, list[Wanted]] = {}
+        for some in dict.fromkeys(passages):
             if some not in self._made:
-                waiting.setdefault(some[0].page // source.PAGES, []).append(some)
+                waiting.setdefault(some.place.page // source.PAGES, []).append(some)
         new = False
         for some in waiting.values():
-            cut = self._cut(some, ink)
-            for place in some:
-                if made := cut.get(place):
+            try:
+                cut = self._cut(some, ink)
+            except far.Away:
+                continue
+            for passage in some:
+                if made := cut.get(passage):
                     send(made.sent())
                     new = True
-                self._made[place] = made
-        if left := [some for some in dict.fromkeys(figures) if some not in self._made]:
-            drawn = self._cut_figures(left, ink)
+                self._made[passage] = made
+        fresh = [some for some in dict.fromkeys(figures) if some not in self._made]
+        here = [some for some in fresh if not far.is_far(some[0])]
+        there = [some for some in fresh if far.is_far(some[0])]
+        for left in filter(None, (here, there)):
+            try:
+                drawn = self._cut_figures(left, ink)
+            except far.Away:
+                continue
             for figure in left:
                 if made := drawn.get(figure):
                     send(made.sent())
                     new = True
                 self._made[figure] = made
-        if fresh := [some for some in dict.fromkeys(formulas) if some and some not in self._made]:
+        if signs := [some for some in dict.fromkeys(formulas) if some and some not in self._made]:
             cell = system.cell(self._cell)
-            for some in fresh:
-                made = typeset.picture(some, cell, columns, ink)
+            for some in signs:
+                if isinstance(some, Formula):
+                    room = min(some.columns, len(_NUMBERS))
+                    made = typeset.picture(some.latex, cell, room, ink, some.inside)
+                else:
+                    made = typeset.picture(some, cell, columns, ink)
                 if made and made.rows <= len(_NUMBERS):
-                    self._made[some] = Original(self._next, made.columns, made.rows, made.png)
+                    self._made[some] = Original(
+                        self._next, made.columns, made.rows, made.png, made.inside
+                    )
                     self._next += 1
                     send(self._made[some].sent())
                     new = True
@@ -188,17 +229,17 @@ class Originals:
             self._next += 1
         return made
 
-    def _cut(self, places: list[tuple[Place, int]], ink: str) -> dict[tuple[Place, int], Original]:
+    def _cut(self, asked: list[Wanted], ink: str) -> dict[Wanted, Original]:
         """Cut out passages of one source."""
         cell = system.cell(self._cell)
-        fitting = {(place, min(columns, len(_NUMBERS))): columns for place, columns in places}
-        if far.is_far(places[0][0].page // source.PAGES):
+        fitting = {replace(some, columns=min(some.columns, len(_NUMBERS))): some for some in asked}
+        if far.is_far(asked[0].place.page // source.PAGES):
             cut = self._far.cut(list(fitting), cell, ink) if self._far else {}
         else:
             cut = cuttings.cut(list(fitting), self._map, self._sources, self._python, cell, ink)
         made = {}
-        for (place, columns), (across, down, png) in cut.items():
+        for some, (across, down, png) in cut.items():
             if down <= len(_NUMBERS):
-                made[place, fitting[place, columns]] = Original(self._next, across, down, png)
+                made[fitting[some]] = Original(self._next, across, down, png)
                 self._next += 1
         return made

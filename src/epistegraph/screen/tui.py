@@ -12,7 +12,7 @@ import subprocess
 import sys
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, replace
 from functools import partial
 from itertools import batched
@@ -41,18 +41,21 @@ from ..models import jobs, manage, setup
 from ..search.backward import Node, Search
 from ..search.compute import Computation, Unreadable
 from ..search.desk import at_desk
-from ..sources import sending
+from ..sources import far, sending, source
+from ..sources.cuttings import Wanted
+from ..sources.link import source_of
 from ..sources.passage import Place
 from ..wording import why_failed
-from . import looks
+from . import looks, markdown, tables, typeset
 from .commands import Commands
-from .originals import Original, Originals, Sized, can_show
+from .originals import Formula, Original, Originals, Sized, can_show
 from .picker import Choice, Line, Picker, closest, laid_out
 
 # The layout follows the window. All of its width is used.
 _NARROW = 90  # columns of a window in which each depth moves less to the right
 _BESIDE = 110  # columns of text from which a passage stands beside the words that it speaks to
 _SHORT = 30  # rows of a window in which no row is left empty
+_MORE = " …"  # where a text goes on
 _STEPS = 6  # of the running search that are shown, the last ones
 _FIGURE = 44  # columns of a figure at least, when more than one stand side by side
 _PRINTED = 120  # columns of a printed passage at most, which is wider than a page is printed
@@ -143,26 +146,33 @@ class Job:
 
 
 def _short(text: str, most: int = 160) -> str:
-    text = " ".join(text.split())
-    return text if len(text) <= most else text[:most].rsplit(" ", 1)[0] + " …"
+    """The beginning of a text, on one line."""
+    return _beginning(" ".join(text.split()), most)
+
+
+def _beginning(text: str, most: int = 160) -> str:
+    """The beginning of a text as it is written. A formula is not cut apart, unless the text begins
+    with it, and no row of a table.
+    """
+    if len(text) <= most:
+        return text
+    end = max(text.rfind(" ", 0, most), text.rfind("\n", 0, most), 0) or most
+    for first, last, _, _ in typeset.formulas(text):
+        if 0 < first < end < last:
+            end = first
+    for table in tables.find(text):
+        if table.start < end < table.end:
+            end = text.find("\n", max(end, table.rows[0][0][0] if table.rows else end))
+            end = end if 0 <= end < table.end else table.end
+    return text if end >= len(text) else text[:end].rstrip() + _MORE
+
+
+def _is_as_typed(style: Style | str) -> bool:
+    return isinstance(style, Style) and markdown.AS_TYPED in style.meta
 
 
 def _spinner() -> str:
     return "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"[int(time.monotonic() * 5) % 10]
-
-
-def _is_plain(text: str) -> bool:
-    """Say whether a text is only words, so that nothing is lost when it is shown as text."""
-    return not re.search(r"[^\w\s.,;:!?()'\"“”‘’–-]|\d|\b(?![aAI])[A-Za-z]\b|[¨´`˜ˆ]", text)
-
-
-def _passage(text: str, quotes: list[str]) -> Text:
-    """The words of a passage, with the pieces that matter here underlined."""
-    entry = Text(text)
-    for quote in quotes:
-        if (start := text.find(quote)) >= 0:
-            entry.stylize("underline", start, start + len(quote))
-    return entry
 
 
 def _time(seconds: float) -> str:
@@ -318,7 +328,10 @@ class Tui(App[None]):
         self._figure = 0  # the number of the chosen one, among those that stand side by side
         self._opened: set[Way] = set()
         self._told: set[int] = set()  # the passages whose branches the path shows already
-        self._deep: set[tuple[Place, int]] = set()  # passages to show as printed, with the room
+        self._deep: set[Wanted] = set()  # passages and quotes to show as printed
+        self._formulas: set[Formula] = set()  # those of the texts on the screen
+        self._kinds: dict[int, str] = {}  # what the sources with lines are, by their numbers
+        self._unknown: set[int] = set()  # those of which only the other computer can say it
         self._rows: list[Row] = []
         self._width, self._height = 104, 40  # of the window
         self._resized: Timer | None = None  # runs while the size of the window changes
@@ -1061,7 +1074,7 @@ class Tui(App[None]):
         composer = self.query_one(Composer)
         composer.placeholder = "Write your own reasoning, Enter puts your sources beside it"
         composer.focus()
-        about = _short(self.search.nodes[self._writing].text)
+        about = _short(self._whole_in_line(self._writing))
         self.say(f"Your reasoning about: {about}   (Escape: leave it)")
 
     def _end_writing(self) -> None:
@@ -1150,7 +1163,7 @@ class Tui(App[None]):
         row = self._row()
         if self._writing is None and row and row.path and row.node and self.search.id is not None:
             self._pointed = row.node
-            about = _short(self.search.nodes[row.node].text)
+            about = _short(self._whole_in_line(row.node))
             self.say(f"About: {about}   (Escape: not about this)")
 
     def on_input_submitted(self, event: Input.Submitted) -> None:
@@ -1478,15 +1491,17 @@ class Tui(App[None]):
 
     def _show_originals(self) -> None:
         """Get the pictures of the passages on the screen, and show them when they are there."""
+        if self._unknown:
+            self.run_worker(self._ask_kinds, thread=True, group="kinds", exclusive=True)
         if self._originals is None:
             return
         room = self._room(0)
         search, places = self.search, []
         if search:
-            places = [(node.place, room) for node in search.nodes if node.place and not node.gone]
+            places = [Wanted(n.place, room) for n in search.nodes if n.place and not n.gone]
             places += self._deep
         figures = [self._sized(figure.id) for figure in search.figures] if search else []
-        formulas = []
+        formulas: list[Formula | str] = [*self._formulas]
         for some in self._computations():
             formulas += [some.shown.asked_latex, some.shown.latex]
         if not places and not figures and not any(formulas):
@@ -1499,9 +1514,9 @@ class Tui(App[None]):
 
     def _make_originals(
         self,
-        places: list[tuple[Place, int]],
+        places: list[Wanted],
         figures: list[Sized],
-        formulas: list[str],
+        formulas: list[Formula | str],
         room: int,
         ink: str,
     ) -> None:
@@ -1514,6 +1529,19 @@ class Tui(App[None]):
                 new = self._originals.make(places, some, formulas, room, ink, self._send)
             if new:
                 self.call_from_thread(self._show)
+
+    def _ask_kinds(self) -> None:
+        """Ask the other computer once what its sources are."""
+        try:
+            cards = self.desk.there.cards() if self.desk.there else {}
+        except (far.Away, OSError):
+            return  # it is asked again with the next search or the next step on the screen
+        asked, self._unknown = self._unknown, set()
+        self._kinds |= {
+            number: cards[number][0].kind if number in cards else "" for number in asked
+        }
+        if any(self._kinds[number] == "markdown" for number in asked) and self.is_running:
+            self.call_from_thread(self._draw)
 
     def _send(self, signs: str) -> None:
         """Write to the terminal what is not text."""
@@ -1533,7 +1561,7 @@ class Tui(App[None]):
 
     def _show(self) -> None:
         search = self.search
-        self._deep = set()
+        self._deep, self._formulas = set(), set()
         if search is None:
             self._fill(self._listed + self._sum_lines())
             return
@@ -1560,9 +1588,13 @@ class Tui(App[None]):
             entry = Text("" if n else "You asked first  ", style=look.soft)
             entry.append(question, style=look.text)
             lines.append((Row(search=number), self._marked("↑", entry), 0))
-        entry = Text(search.question, style=look.question)
+        entry: RenderableType = Text(search.question, style=look.question)
         if search.under is not None:
-            entry.append(f"\nabout “{_short(search.about, 90)}”", style=look.link)
+            about = Text(
+                f"about “{_short(tables.said(search.about, 0, len(search.about)), 90)}”",
+                style=look.link,
+            )
+            entry = Group(entry, self._typeset(about, self._room(0)))
         lines.append((Row((0,)), self._marked("?", entry, look.node), 0))
         self._told = {0, *search.path()}
         lines += self._below_lines((0,), 1)
@@ -1585,17 +1617,21 @@ class Tui(App[None]):
             some, uses = search.nodes[node], search.uses(node)
             entry = Text()
             for above, need, _ in uses:
+                words = self._in_line(search.nodes[above], need.words)
                 if above:
-                    said = f"explains “{need.words}” in passage {number.get(above, '?')}"
+                    said = f"explains “{words}” in passage {number.get(above, '?')}"
                 else:
-                    said = f"for “{need.words}” in your question" if need.words else ""
+                    said = f"for “{words}” in your question" if words else ""
                 if said:
                     entry.append(f"{'\n' if entry else ''}→ {said}", style=self._look.link)
-            text = _passage(some.text, [link.quote for _, _, link in uses])
-            original = self._original(some, self._room(0))
-            pieces = [self._about(some), *self._gap(), original or text]
+            room = self._room(0)
+            original = self._original(some, room)
+            quotes = [link.quote for _, _, link in uses]
+            shown = original or self._read(some, room, self._text(0), quotes)
+            pieces = [self._about(some), *self._gap(), shown]
             if entry:  # a picture ends with room
-                pieces += [entry] if original else [*self._gap(), entry]
+                pieces += [] if original else self._gap()
+                pieces.append(self._typeset(entry, room))
             shown = Group(*pieces)
             row = Row(self._way_to(node))
             lines.append((row, self._marked(f"{number[node]:>2}", shown, self._look.node), 0))
@@ -1637,7 +1673,7 @@ class Tui(App[None]):
             if some.node == node:
                 quotes = [(piece.node, piece.quote) for piece in some.beside]
                 quotes += [
-                    (there, _short(self.search.nodes[there].text)) for there in some.untouched
+                    (there, _beginning(self.search.nodes[there].text)) for there in some.untouched
                 ]
                 found += [((r, i), *it) for i, it in enumerate(quotes) if it[0] is not None]
         return found
@@ -1656,7 +1692,8 @@ class Tui(App[None]):
                 continue
             below = depth
             if need.words:
-                words = Text(f"“{need.words}”", style=look.link)
+                said = self._in_line(self.search.nodes[path[-1]], need.words)
+                words = self._typeset(Text(f"“{said}”", style=look.link), self._room(depth))
                 lines.append((Row((*path, n)), self._marked("↳", words, look.link), depth))
                 below += 1
             for link in need.links:
@@ -1664,12 +1701,161 @@ class Tui(App[None]):
                     lines += self._branch_lines((*path, n, link.node), link.quote, below)
         return lines + self._open_lines(path, depth)
 
-    def _original(self, node: Node, room: int) -> Original | None:
-        """The passage as it is printed. One that has no picture yet for its room gets it soon."""
+    def _original(self, node: Node, room: int, quote: str = "") -> Original | None:
+        """The passage, or a quote from it, as it is printed. One that has no picture yet for its
+        room gets it soon.
+        """
         if not self._originals or not node.place or node.gone:
             return None
-        self._deep.add((node.place, room))
-        return self._originals.get((node.place, room))
+        wanted = Wanted(node.place, room, quote)
+        self._deep.add(wanted)
+        return self._originals.get(wanted)
+
+    def _is_markdown(self, node: Node) -> bool:
+        """Whether a passage is from a Markdown file. Only a source with lines can be one."""
+        if not node.place or not re.search(r", line \d+$", node.title):
+            return False
+        number = node.place.page // source.PAGES
+        if number not in self._kinds:
+            if far.is_far(number):
+                self._unknown.add(number)
+                return False
+            try:
+                self._kinds[number] = source_of(node.place, self.settings.sources)[1].kind
+            except (OSError, ValueError):
+                self._kinds[number] = ""
+        return self._kinds[number] == "markdown"
+
+    def _blocks(self, node: Node) -> tuple[markdown.Block, ...]:
+        if not self._is_markdown(node):
+            return markdown.as_typed(node.text)
+        look = self._look
+        return markdown.read(node.text, look.link, look.link, node.kind == "code")
+
+    def _in_line(self, node: Node, words: str) -> str:
+        """A piece of a passage for a place with only one line."""
+        start = node.text.find(words) if words else -1
+        if start < 0:
+            return words
+        pieces = []
+        for block in self._blocks(node):
+            first, last = block.span(start, start + len(words))
+            pieces.append(tables.said(block.words.plain, first, last))
+        return " ".join(filter(None, pieces)) or words
+
+    def _whole_in_line(self, node: int) -> str:
+        some = self.search.nodes[node]
+        return self._in_line(some, some.text)
+
+    def _read(
+        self, node: Node, room: int, wide: int, quotes: Sequence[str] = (), only: str = ""
+    ) -> RenderableType:
+        """The text of a passage, with the quotes from it underlined, or `only` one quote.
+
+        `wide` are all columns there are, for a table, and `room` those for a formula.
+        """
+        blocks, start, end = self._blocks(node), 0, len(node.text)
+        goes_on = only.endswith(_MORE)
+        if only:
+            typed = only.removesuffix(_MORE)
+            if (start := node.text.find(typed)) < 0:
+                blocks, start = markdown.as_typed(typed), 0
+            end = start + len(typed)
+        used = [(block, *block.span(start, end)) for block in blocks]
+        used = [some for some in used if some[1] < some[2]]
+        found = [(at, at + len(quote)) for quote in quotes if (at := node.text.find(quote)) >= 0]
+        is_words = only and not any(
+            block.is_code
+            or any(a.start < last and first < a.end for a in tables.find(block.words.plain))
+            for block, first, last in used
+        )
+        pieces: list[RenderableType] = []
+        for n, (block, first, last) in enumerate(used):
+            before = "“" if is_words and not n else ""
+            after = _MORE if goes_on and n + 1 == len(used) else ""
+            after += "”" if is_words and n + 1 == len(used) else ""
+            marks = [block.span(*some) for some in found]
+            is_hanging = bool(block.first) and (len(used) > 1 or not only or block.is_code)
+            less = len(block.first) * is_hanging
+            rooms = max(room - less, 1), max(wide - less, 1)
+            shown = self._block(block, (first, last), marks, rooms, (before, after))
+            if is_hanging:
+                shown = markdown.Hanging(shown, block.first, block.rest, self._look.soft)
+            pieces += [Text(), shown] if n and block.gap else [shown]
+        return pieces[0] if len(pieces) == 1 else Group(*pieces)
+
+    def _block(
+        self,
+        block: markdown.Block,
+        piece: tables.Span,
+        marks: list[tables.Span],
+        rooms: tuple[int, int],
+        around: tuple[str, str],
+    ) -> RenderableType:
+        """A piece of a block, between the signs `around` it, with the `marks` underlined.
+
+        `rooms` are the columns for a formula and those for a table.
+        """
+        words, (at, end) = block.words.copy(), piece
+        room, wide = rooms
+        for mark in marks:
+            words.stylize("underline", *mark)
+        pieces: list[RenderableType] = []
+
+        def put(some: Text) -> None:
+            if some.plain.strip():
+                pieces.extend([Text()] * bool(pieces))
+                pieces.append(some if block.is_code else self._typeset(some, room))
+
+        line = Text(around[0])
+        for table in tables.find(words.plain) if not block.is_code else ():
+            if table.end <= at or end <= table.start:
+                continue
+            before = line.append_text(words[at : max(table.start, at)])
+            before.rstrip()
+            put(before)
+            pieces.extend([Text()] * bool(pieces))
+            cell = partial(self._typeset, room=room)
+            look = self._look
+            pieces.append(
+                tables.drawn(block.words, table, wide, look.line, cell, (at, end), marks, look.node)
+            )
+            line, at = Text(), min(table.end, end)
+            at += len(words.plain[at:end]) - len(words.plain[at:end].lstrip("\n"))
+        put(line.append_text(words[at:end]).append(around[1]))
+        return pieces[0] if len(pieces) == 1 else Group(*pieces)
+
+    def _typeset(self, words: Text, room: int) -> RenderableType:
+        """The words with their formulas in LaTeX typeset: in the line when they are low enough, and
+        else on lines of their own. One that has no picture stays as it is written.
+        """
+        if not self._originals:
+            return words
+        pieces: list[RenderableType] = []
+        line, at = words.blank_copy(), 0
+        typed = [span for span in words.spans if _is_as_typed(span.style)]
+        for first, last, latex, inside in typeset.formulas(words.plain):
+            if any(span.start <= first < span.end for span in typed):
+                continue
+            formula = Formula(latex, room, inside)
+            self._formulas.add(formula)
+            if not (original := self._originals.get(formula)):
+                continue
+            line.append_text(words[at:first])
+            at = last
+            if original.inside:
+                line.append_text(original.in_line())
+                continue
+            line.rstrip()
+            pieces += [line, original] if line else [original]
+            line = words.blank_copy()
+            at += len(words.plain[at:]) - len(words.plain[at:].lstrip())
+        if not at:
+            return words
+        line.append_text(words[at:])
+        if not pieces:
+            return line
+        return Group(*pieces, line) if line else Group(*pieces)
 
     def _room(self, depth: int) -> int:
         """The columns for a picture, so that it is whole at this depth.
@@ -1710,10 +1896,12 @@ class Tui(App[None]):
         for n, need in enumerate(self.search.nodes[path[-1]].needs):
             if not need.links and (need.words or need.looked):
                 entry = Text("it also uses " if path != (0,) else "", style=look.soft)
-                entry.append(f"“{need.words}”" if need.words else "", style=look.link)
+                words = self._in_line(self.search.nodes[path[-1]], need.words)
+                entry.append(f"“{words}”" if words else "", style=look.link)
                 said = "not found in your sources" if need.looked else "not looked for yet"
                 entry.append(f"  {said}", style=look.gap if need.looked else look.soft)
-                lines.append((Row((*path, n)), self._marked("○", entry, look.gap), depth))
+                shown = self._typeset(entry, self._room(depth))
+                lines.append((Row((*path, n)), self._marked("○", shown, look.gap), depth))
         return lines
 
     def _below_lines(self, path: Way, depth: int) -> list[tuple[Row | None, RenderableType, int]]:
@@ -1773,9 +1961,10 @@ class Tui(App[None]):
     ) -> list[tuple[Row | None, RenderableType, int]]:
         """A passage that stands below another one, with everything that goes on from it.
 
-        In the graph the person opens it. The path shows it open, but the branches of a passage
-        only once, because the same one can stand beside many reasonings. With `claim`, the words
-        of the person that it speaks to stand on the left of it, in the same line of the list.
+        In the graph the person opens it, and before that it shows the quote. The path shows the
+        quote with the branches, but those of a passage only once, because the same one can stand
+        beside many reasonings. With `claim`, the words of the person that it speaks to stand on the
+        left of it, in the same line of the list.
         """
         there, search = path[-1], self.search
         node, more = search.nodes[there], search.goes_on(there)
@@ -1798,14 +1987,14 @@ class Tui(App[None]):
                 # Not used in the reasoning. Its text stands in the list as a passage of its own.
                 entry = self._about(node, said)
                 return [(Row(path), self._marked(mark, entry, style), depth)]
-        text = _passage(node.text, [quote]) if whole else Text(f"“{quote}”")
         left = self._text(depth) * 2 // 5
-        room = min(self._text(depth) - left - 5, _PRINTED) if claim else self._room(depth)
-        printed = whole or not _is_plain(quote)
-        if self._as_path and inside:  # it is printed right above
-            printed = False
-        original = self._original(node, room) if printed else None
-        entry = self._marked(mark, Group(self._about(node, said), original or text), style)
+        wide = self._text(depth) - left - 5 if claim else self._text(depth)
+        room = min(wide, _PRINTED) if claim else self._room(depth)
+        if whole:
+            shown = self._original(node, room) or self._read(node, room, wide, [quote])
+        else:
+            shown = self._original(node, room, quote) or self._read(node, room, wide, only=quote)
+        entry = self._marked(mark, Group(self._about(node, said), shown), style)
         if claim:
             entry = self._pair("↳", claim, entry, depth)
         lines: list[tuple[Row | None, RenderableType, int]] = [(Row(path), entry, depth)]

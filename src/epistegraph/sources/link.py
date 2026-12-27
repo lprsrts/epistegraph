@@ -79,7 +79,7 @@ def position(place: Place, sources: Path) -> Position:
     if card.kind not in source.LINED:
         return Position(file, page, unit=source.unit(card.kind))
     whole = source.load(folder)
-    for some in source.paragraphs(whole.blocks):
+    for some in source.paragraphs(whole.blocks, card.kind):
         if (some.page, some.para) == (page, place.para):
             return Position(file, page, whole.blocks[some.first].line or page)
     return Position(file, page, page)

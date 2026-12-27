@@ -732,14 +732,18 @@ def _split_again(
 ) -> None:
     """Split sources by the rules as they are now, without reading their files.
 
-    The kept searches get the new texts and places of their passages.
+    The kept searches get the new texts and places of their passages. It is one source at a time,
+    as a wiki does not fit into the memory, and so that nothing is left over after a stop.
     """
-    old = source.wordings(settings.map)
-    source.replace([source.load(folder) for folder in folders], settings.map)
-    new = source.wordings(settings.map)
-    with Store(settings.state, settings.map.stem) as store:
-        trail.follow(store, old, new)
-    changed = sum(old.get(id) != some for id, some in new.items())
+    changed = 0
+    for folder in folders:
+        some = source.load(folder)
+        old = source.wordings(settings.map, some.card.id)
+        source.replace([some], settings.map, drop=False)
+        new = source.wordings(settings.map, some.card.id)
+        with Store(settings.state, settings.map.stem) as store:
+            trail.follow(store, old, new)
+        changed += sum(old.get(id) != text for id, text in new.items())
     tell(f"new or changed: {count(changed, 'passage')}")
 
 

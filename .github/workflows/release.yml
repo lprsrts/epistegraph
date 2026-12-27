@@ -22,7 +22,9 @@ jobs:
           enable-cache: false
       - name: The tag names the version of pyproject.toml
         run: test "$GITHUB_REF_NAME" = "v$(uv version --short)"
-      - run: uvx ruff check src
+      - run: uvx ruff check src tests
+      - name: The tests pass
+        run: uv run --locked pytest
       - run: uv build
       - name: The package installs and starts
         run: uv run --isolated --no-project --python 3.13 --with dist/*.whl epistegraph --help

@@ -3,6 +3,7 @@
 import json
 import subprocess
 from collections.abc import Sequence
+from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
 
@@ -16,37 +17,47 @@ _LINE = 11.5  # points of a page that become one line of the terminal
 type Cutting = tuple[int, int, str]
 
 
+@dataclass(frozen=True, slots=True)
+class Wanted:
+    """A passage to cut out, with the columns that it has. With `quote` only its lines are."""
+
+    place: Place
+    columns: int
+    quote: str = ""
+
+
 def cut(
-    places: Sequence[tuple[Place, int]],
+    asked: Sequence[Wanted],
     map: Path,
     sources: Path,
     python: Path,
     cell: tuple[int, int],
     ink: str,
-) -> dict[tuple[Place, int], Cutting]:
-    """Cut out passages of one source, each with the columns that it has.
+) -> dict[Wanted, Cutting]:
+    """Cut out passages of one source, or quotes from them.
 
     `cell` is the size of a sign in pixels and `ink` the colour of the letters. A passage that has
     no page, or whose file is gone, is not in the result.
     """
     try:
-        folder, card = link.source_of(places[0][0], sources)
+        folder, card = link.source_of(asked[0].place, sources)
         file = source.printed(folder, card)
         if not file:
             return {}
         with Map(map) as some_map:
-            spans = some_map.spans([place for place, _ in places])
+            spans = some_map.spans([some.place for some in asked])
             blocks = _blocks(folder, card.read, source.is_split_now(some_map.db, card.id))
     except (OSError, ValueError):
         return {}
-    asked, lines = [], []
-    for place, columns in places:
-        if place in spans and (boxes := _boxes(blocks, *spans[place])):
-            asked.append((place, columns))
-            form = {"line": _LINE, "cell": list(cell), "columns": columns, "ink": ink}
-            lines.append({"page": place.page % source.PAGES, "boxes": boxes, **form})
-    made = zip(asked, _run(python, file, lines), strict=False)
-    return {place: some for place, some in made if some}
+    there, lines = [], []
+    for some in asked:
+        if some.place in spans and (boxes := _boxes(blocks, *spans[some.place])):
+            there.append(some)
+            form = {"line": _LINE, "cell": list(cell), "columns": some.columns, "ink": ink}
+            page = some.place.page % source.PAGES
+            lines.append({"page": page, "boxes": boxes, "quote": some.quote, **form})
+    made = zip(there, _run(python, file, lines), strict=False)
+    return {some: cutting for some, cutting in made if cutting}
 
 
 def cut_figures(
@@ -117,7 +128,8 @@ def _blocks(folder: Path, read: str, ordered: bool) -> tuple[source.Block, ...]:
 
 
 def _boxes(blocks: Sequence[source.Block], first: int, last: int) -> list[tuple]:
-    """The boxes of a passage with their texts, and the formulas after it without a text.
+    """The boxes of a passage, and the formulas after it without a text: each with its text as the
+    passage has it, the box of its number or None, and whether it is a displayed equation.
 
     An equation that is drawn as shapes can be missing among the blocks, so that only its number is
     there. Then the box is the room of the equation, and the third value the box of the number.
@@ -141,11 +153,14 @@ def _boxes(blocks: Sequence[source.Block], first: int, last: int) -> list[tuple]
         room = layout.room_of(block, page) if layout.is_number(block) else None
         beside = before and before.kind == block.kind == "formula"
         if room:
-            boxes.append((room, "", block.box))
+            boxes.append((room, block.text, block.box, True))
         elif beside and layout.share_a_line(boxes[-1][0], block.box):
-            one, other = boxes[-1][0], block.box
-            boxes[-1] = ((*map(min, one[:2], other[:2]), *map(max, one[2:], other[2:])), "")
+            (one, text, *_), other = boxes[-1], block.box
+            both = (*map(min, one[:2], other[:2]), *map(max, one[2:], other[2:]))
+            boxes[-1] = (both, f"{text} {block.latex or block.text}", None, True)
         else:
-            boxes.append((block.box, block.text))
+            equation = block.kind == "formula"
+            text = block.latex if equation and block.latex else block.text
+            boxes.append((block.box, text, None, equation))
         before = block
     return boxes

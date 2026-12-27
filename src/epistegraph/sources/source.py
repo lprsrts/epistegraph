@@ -63,7 +63,7 @@ from numpy.typing import NDArray
 
 from .. import config
 from ..models import embed as embedding
-from . import layout, mend
+from . import boxes, layout, mend
 from .passage import Place
 
 BLOCK_KINDS = (
@@ -82,7 +82,9 @@ BLOCK_KINDS = (
 )
 """The kinds of a block."""
 
-RULES = "2"  # by which a source is split into passages, with those of `mend`
+# By which a source is split into passages, with those of `mend` and `boxes`. A map made with others
+# gets its passages anew. Kinds that are not here never had others.
+RULES = {"pdf": "2", "wiki": "3", "markdown": "3"}
 GAP = "[…]"  # stands in a passage for a formula that could not be read
 
 PASSAGE_KINDS = ("text", "list", "formula", "code", "table", "caption", "footnote")
@@ -264,8 +266,8 @@ def load(folder: str | PathLike[str]) -> Source:
     """Read the folder of a source: its card, and its blocks in the order of the file.
 
     The module docstring describes the two files. The texts of a PDF file are repaired as
-    `mend` says, in its code only the umlauts. Fields that the card does not have get the defaults
-    of `Card`.
+    `mend` says, in its code only the umlauts, and the boxes of a wiki as `boxes` says. Fields
+    that the card does not have get the defaults of `Card`.
 
     Raises FileNotFoundError when one of the files is missing, and ValueError when a file does not
     have the described form. The message names the file, and for a block the number of its line.
@@ -289,6 +291,10 @@ def load(folder: str | PathLike[str]) -> Source:
         for n, block in enumerate(blocks):
             text = mend.umlauts(block.text) if block.kind == "code" else next(prose)
             if text != block.text:
+                blocks[n] = with_other(block, text=text)
+    elif about.kind == "wiki":
+        for n, block in enumerate(blocks):
+            if block.kind == "table" and (text := boxes.readable(block.text)) != block.text:
                 blocks[n] = with_other(block, text=text)
     return Source(about, tuple(blocks))
 
@@ -441,8 +447,8 @@ class _Growing:
     last: int
 
 
-def paragraphs(blocks: Iterable[Block]) -> tuple[Paragraph, ...]:
-    """Return the passages of a source, the author's paragraphs, in reading order.
+def paragraphs(blocks: Iterable[Block], kind: str) -> tuple[Paragraph, ...]:
+    """Return the passages of a source of this kind, the author's paragraphs, in reading order.
 
     - A heading gives no passage. It is the section of the passages after it.
     - Page headers, page footers, pictures and indexes are left out, and so are the lines inside the
@@ -456,9 +462,10 @@ def paragraphs(blocks: Iterable[Block]) -> tuple[Paragraph, ...]:
 
     The texts are cleaned: plain letters for ligatures, single spaces, Unicode form NFC. A formula
     gives its LaTeX when it has one. Code and tables that are not from a printed page
-    keep their lines. Raises
+    keep their lines, and so does all of Markdown, where they part the items of a list. Raises
     ValueError for a block of an unknown kind.
     """
+    in_lines = kind == "markdown"
     blocks = layout.in_order(blocks)
     holders = defaultdict(list)  # page: the boxes of its tables and indexes
     for position, block in enumerate(blocks):
@@ -481,6 +488,8 @@ def paragraphs(blocks: Iterable[Block]) -> tuple[Paragraph, ...]:
         text = _clean(block.latex) if reads else ""
         if (block.line or block.box is None) and block.kind in ("code", "table"):
             text = _laid_out(block.text)
+        elif in_lines and block.kind != "heading":
+            text = unicodedata.normalize("NFC", _laid_out(block.text))
         text = text or _clean(block.text)
         if block.kind in _SKIPPED_INSIDE and _is_inside(block, holders.get(block.page, ())):
             continue
@@ -524,7 +533,7 @@ def paragraphs(blocks: Iterable[Block]) -> tuple[Paragraph, ...]:
     found: list[Paragraph] = []
     on_page: Counter[int] = Counter()  # how many passages each page has so far
     for one in grown:
-        text = " ".join(one.texts)
+        text = ("\n\n" if in_lines else " ").join(one.texts)
         if not _has_letter(text):
             continue
         on_page[one.page] += 1
@@ -585,14 +594,17 @@ def known(path: str | PathLike[str]) -> dict[int, tuple[str, int]]:
 def split_before(path: str | PathLike[str]) -> frozenset[int]:
     """Return the ids of the sources in the map that were split by other rules than `RULES`."""
     with closing(_open(path)) as db:
-        ids = [id for (id,) in db.execute("SELECT id FROM source WHERE kind = 'pdf'")]
-        return frozenset(id for id in ids if not is_split_now(db, id))
+        kinds = db.execute("SELECT id, kind FROM source").fetchall()
+        return frozenset(id for id, kind in kinds if kind in RULES and not is_split_now(db, id))
 
 
 def is_split_now(db: sqlite3.Connection, number: int) -> bool:
     """Say whether a source in the map was split by the rules as they are now."""
-    row = db.execute("SELECT value FROM meta WHERE key = ?", (_rules_key(number),)).fetchone()
-    return row == (RULES,)
+    row = db.execute(
+        "SELECT kind, value FROM source LEFT JOIN meta ON key = ? WHERE id = ?",
+        (_rules_key(number), number),
+    ).fetchone()
+    return row is not None and row[1] == RULES.get(row[0], "2")
 
 
 def _rules_key(number: int) -> str:
@@ -643,7 +655,7 @@ def changed(source: Source, path: str | PathLike[str]) -> frozenset[Place]:
     """
     number = source.card.id
     new = defaultdict(set)
-    for p in paragraphs(source.blocks):
+    for p in paragraphs(source.blocks, source.card.kind):
         new[number * PAGES + p.page, p.section].add((p.para, p.text))
     old = defaultdict(set)
     with closing(_open(path)) as db:
@@ -660,12 +672,17 @@ def changed(source: Source, path: str | PathLike[str]) -> frozenset[Place]:
 
 
 def replace(
-    sources: Iterable[Source], path: str | PathLike[str], *, now: str | None = None
+    sources: Iterable[Source],
+    path: str | PathLike[str],
+    *,
+    now: str | None = None,
+    drop: bool = True,
 ) -> Built:
     """Put sources into the map `path` in place of those with their ids. Return how much they have.
 
     The vectors of passages whose text is another one now, or which are gone, are removed. Those of
-    the new texts are not made here, see `vectors`.
+    the new texts are not made here, see `vectors`. Without `drop` they are only marked, and the
+    next `vectors` removes them. It writes the files anew, which takes long for a large map.
 
     Raises FileNotFoundError when the map is missing, and ValueError for the limits of `build`.
     """
@@ -677,7 +694,8 @@ def replace(
         new = {id: text for some in sources for id, text in _texts(db, some.card.id).items()}
         _mark_stale(db, [id for id, text in old.items() if new.get(id) != text])
         _write_totals(db, now)
-    _drop_stale(Path(path).resolve())
+    if drop:
+        _drop_stale(Path(path).resolve())
     return written
 
 
@@ -729,10 +747,12 @@ def _write_totals(db: sqlite3.Connection, now: str | None) -> None:
     _write_meta(db, {"extended": now, **totals})
 
 
-def wordings(path: str | PathLike[str]) -> dict[int, tuple[str, str]]:
-    """Return the section and the text of every passage in the map, by its id."""
+def wordings(path: str | PathLike[str], number: int) -> dict[int, tuple[str, str]]:
+    """Return the section and the text of every passage of a source in the map, by its id."""
     with closing(_open(path)) as db:
-        rows = db.execute("SELECT id, section, text FROM passage")
+        rows = db.execute(
+            "SELECT id, section, text FROM passage WHERE id BETWEEN ? AND ?", _span(number)
+        )
         return {id: (section, text) for id, section, text in rows}
 
 
@@ -770,7 +790,7 @@ def _write_sources(db: sqlite3.Connection, sources: list[Source]) -> Built:
     """Write the rows of the sources, and return how much was written. The caller commits them."""
     pages = passages = 0
     for source in sources:
-        found = paragraphs(source.blocks)
+        found = paragraphs(source.blocks, source.card.kind)
         pages += _write_source(db, source, found)
         passages += len(found)
     return Built(len(sources), pages, passages)
@@ -816,7 +836,7 @@ def _write_source(db: sqlite3.Connection, source: Source, found: tuple[Paragraph
     # The fields of `Card` before `folder` and the first columns of the table have the same order.
     values = (*astuple(card)[:-2], len(source.blocks), len(found))
     db.execute(f"INSERT INTO source VALUES ({','.join('?' * len(values))})", values)
-    _write_meta(db, {_rules_key(card.id): RULES})
+    _write_meta(db, {_rules_key(card.id): RULES.get(card.kind, "2")})
     db.executemany(
         "INSERT INTO page VALUES (?,?,?,?)",
         [

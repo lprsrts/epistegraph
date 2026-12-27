@@ -2,16 +2,23 @@
 
 A passage is kept once. The phrases that it needs belong to a search, because another question can
 need others of them, or none.
+
+The sources can change after a search. When a passage has a corrected or a longer text, what was
+kept of it goes over to that text. When another passage took its place, it is put aside: it keeps
+its text and all that rests on it, and gets a number on its page below 0, where no source has one.
 """
 
 import json
-from collections.abc import Mapping, Sequence
+import re
+import sqlite3
+import unicodedata
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from difflib import SequenceMatcher
 from typing import TYPE_CHECKING
 
-from ..sources import libraries, mend
+from ..sources import boxes, libraries, mend
 from ..sources.passage import Passage, Place
 from ..sources.source import PAGES, PARAS
 from ..store import Store
@@ -20,6 +27,11 @@ from .compute import Answer, Computation
 
 if TYPE_CHECKING:
     from ..sources.far import Joined
+
+_KEPT = 0.9  # the part of a kept text that a corrected one still has, at least
+_CUT = 60  # letters in a row that a correction takes away at most, as those of a page header
+_RUN = 5  # letters that stand together in both texts, at least, to count as the same ones
+_SHORT = 30  # letters; a shorter text says too little to be found again with other letters
 
 
 @dataclass(frozen=True, slots=True)
@@ -66,34 +78,36 @@ def save(store: Store, search: Search, person: str) -> None:
             )
         shared = _is_shared(store, number)
         numbers = [0]
-        for node in search.nodes[1:]:
+        pieces = _pieces(search)
+        brought: list[Node] = []  # that have the text of the source now, which the store had not
+        ahead: dict[int, str] = {}  # texts that another search has brought since this was read
+        for i, node in enumerate(search.nodes[1:], 1):
             if node.id is None:
-                place = node.place
-                known = db.execute(
-                    "SELECT id, text FROM node WHERE page = ? AND section = ? AND para = ?",
-                    (place.page, place.section, place.para),
-                ).fetchone()
-                if known and known[1] != node.text and not node.gone:
-                    # Its phrases stood in the old text.
-                    db.execute("UPDATE node SET text = ? WHERE id = ?", (node.text, known[0]))
-                    db.execute("DELETE FROM need WHERE node = ?", (known[0],))
-                made = (
-                    known[0]
-                    if known
-                    else db.execute(
-                        "INSERT INTO node(page, section, para, title, text, role)"
-                        " VALUES (?, ?, ?, ?, ?, ?)",
-                        (place.page, place.section, place.para, node.title, node.text, node.role),
-                    ).lastrowid
-                )
+                made = _row_for(db, node, i in pieces)
                 if node.role:  # it can have come without one, beside a reasoning
                     db.execute(
                         "UPDATE node SET role = ? WHERE id = ? AND role = ''", (node.role, made)
                     )
                 ids.append((node, made))
                 numbers.append(made)
+                continue
+            numbers.append(node.id)
+            text, para = db.execute(
+                "SELECT text, para FROM node WHERE id = ?", (node.id,)
+            ).fetchone()
+            if text == node.text:
+                continue
+            if text == node.kept and para >= 0:
+                _give(db, node.id, node.place, text, node.text)
+                brought.append(node)
             else:
-                numbers.append(node.id)
+                ahead[i] = text
+
+        def said(node: int, part: str) -> str:
+            """A part of a passage as it stands in the store."""
+            there = ahead.get(node)
+            return _followed(part, search.nodes[node].text, there) if there else part
+
         for i, node in enumerate(search.nodes):
             owner = (number, numbers[i])
             if shared:
@@ -104,14 +118,17 @@ def save(store: Store, search: Search, person: str) -> None:
                     id = db.execute(
                         "INSERT INTO need(search, node, n, words, search_for, other, looked)"
                         " VALUES (?, ?, ?, ?, ?, ?, ?)",
-                        (*owner, n) + (need.words, need.search, need.other, need.looked),
+                        (*owner, n) + (said(i, need.words), need.search, need.other, need.looked),
                     ).lastrowid
                     ids.append((need, id))
                 else:
                     db.execute("UPDATE need SET looked = ? WHERE id = ?", (need.looked, id))
                 db.executemany(
                     "INSERT OR IGNORE INTO link VALUES (?, ?, ?, ?)",
-                    [(id, numbers[link.node], k, link.quote) for k, link in enumerate(need.links)],
+                    [
+                        (id, numbers[link.node], k, said(link.node, link.quote))
+                        for k, link in enumerate(need.links)
+                    ],
                 )
         db.executemany(
             "INSERT OR IGNORE INTO search_figure VALUES (?, ?, ?)",
@@ -127,12 +144,124 @@ def save(store: Store, search: Search, person: str) -> None:
                     "INSERT INTO reasoning(person, search, node, text, at, read_with)"
                     " VALUES (?, ?, ?, ?, ?, ?)",
                     (person, number, numbers[some.node] or None)
-                    + (some.text, now, _packed(search, some)),
+                    + (some.text, now, _packed(search, some, numbers, said)),
                 )
     for some, id in ids:
         some.id = id
+    for some in brought:
+        some.kept = some.text
     for some in search.reasonings:
         some.at = some.at or now
+
+
+def _pieces(search: Search) -> set[int]:
+    """Return the nodes that can be only a piece of their passage: `_put_beside` had no more."""
+    return {
+        piece.node
+        for some in search.reasonings
+        if some.at
+        for piece in some.beside
+        if piece.node and search.nodes[piece.node].text == piece.quote
+    }
+
+
+def _row_for(db: sqlite3.Connection, node: Node, piece: bool) -> int:
+    """Return the number of the row for a passage that has none yet, and write it when needed.
+
+    What other searches kept at the same place stays with them.
+    """
+    place = node.place
+    at = (place.page, place.section, place.para)
+    known = db.execute(
+        "SELECT id, text FROM node WHERE page = ? AND section = ? AND para = ?", at
+    ).fetchone()
+    if known:
+        id, text = known
+        # A piece says nothing about the rest of its passage.
+        if text == node.text or (node.text in text if node.gone else piece):
+            return id
+        if not node.gone:
+            if _likeness(text, node.text):
+                _give(db, id, place, text, node.text)
+                return id
+            db.execute("UPDATE node SET para = ? WHERE id = ?", (-id, id))
+            _name(db, place, id, text)
+    before = db.execute(
+        "SELECT id FROM node WHERE page = ? AND section = ? AND para < 0 AND text = ?",
+        (*at[:2], node.text),
+    ).fetchone()
+    aside = bool(known) and node.gone
+    if before:
+        if not aside:  # it stands in the source again
+            db.execute("UPDATE node SET para = ? WHERE id = ?", (place.para, before[0]))
+        return before[0]
+    id = db.execute(
+        "INSERT INTO node(page, section, para, title, text, role) VALUES (?, ?, ?, ?, ?, ?)",
+        (*at[:2], None if aside else place.para, node.title, node.text, node.role),
+    ).lastrowid
+    if aside:
+        db.execute("UPDATE node SET para = ? WHERE id = ?", (-id, id))
+        _name(db, place, id, node.text)
+    return id
+
+
+def _give(db: sqlite3.Connection, node: int, place: Place, old: str, new: str) -> None:
+    """Give a kept passage its new text, with all that was kept of the old one."""
+    db.execute("UPDATE node SET text = ? WHERE id = ?", (new, node))
+    _carry(db, node, old, new)
+    _name(db, place, node, old, new)
+
+
+def _carry(db: sqlite3.Connection, node: int, old: str, new: str) -> None:
+    """Give the phrases in a passage, and the quotes from it, the words of its new text."""
+    for need, words in db.execute("SELECT id, words FROM need WHERE node = ?", (node,)).fetchall():
+        db.execute("UPDATE need SET words = ? WHERE id = ?", (_followed(words, old, new), need))
+    for need, quote in db.execute(
+        "SELECT need, quote FROM link WHERE node = ?", (node,)
+    ).fetchall():
+        db.execute(
+            "UPDATE link SET quote = ? WHERE need = ? AND node = ?",
+            (_followed(quote, old, new), need, node),
+        )
+
+
+def _name(db: sqlite3.Connection, place: Place, node: int, old: str, new: str = "") -> None:
+    """Have every reasoning name a passage by its number, since its place says it no longer.
+
+    `old` is the text that it was kept with. With `new` the quotes go over to that text.
+    """
+
+    def change(row: dict) -> None:
+        if row.get("node") is None and row["place"] == asdict(place) and row["quote"] in old:
+            row["node"] = node
+        if new and row.get("node") == node:
+            row["quote"] = _followed(row["quote"], old, new)
+
+    _change_reasonings(db, change)
+
+
+def _change_reasonings(db: sqlite3.Connection, change: Callable[[dict], None]) -> None:
+    """Change what is kept about the passages beside each reasoning, one after the other."""
+    for number, packed in db.execute("SELECT id, read_with FROM reasoning").fetchall():
+        whole = json.loads(packed)
+        for row in whole["beside"] + whole["untouched"]:
+            if row["place"]:
+                change(row)
+        now = json.dumps(whole, ensure_ascii=False)
+        if now != packed:
+            db.execute("UPDATE reasoning SET read_with = ? WHERE id = ?", (now, number))
+
+
+def _followed(part: str, old: str, new: str) -> str:
+    """Return a part of the text `old` as it stands in `new`, or as it was when it was removed."""
+    if part in new:
+        return part
+    if part == old:
+        return new
+    changed = mend.follow(part, old, new)
+    # Where a sentence was removed or replaced, only some letters of other words are left.
+    alike = SequenceMatcher(None, part, changed, autojunk=False).ratio() > 0.5
+    return changed if alike else part
 
 
 def _is_shared(store: Store, number: int) -> bool:
@@ -168,7 +297,7 @@ def load(store: Store, map: "Joined", person: str, number: int) -> Search:
         "SELECT node, text, at, read_with FROM reasoning WHERE search = ? ORDER BY id", (number,)
     ).fetchall()
     _put_beside(store, map, person, search, rows)
-    _check(map, search.nodes[1:])
+    _check(map, search)
     by_id = {node.id: i for i, node in enumerate(search.nodes) if node.id is not None}
     for further, asked, node in store.db.execute(
         "SELECT id, question, under FROM search WHERE parent = ? ORDER BY id", (number,)
@@ -245,7 +374,7 @@ def _kept_node(store: Store, person: str, where: str, values: tuple) -> Node | N
     if row is None:
         return None
     id, page, section, para, title, text, role, knows = row
-    return Node(text, title, Place(page, section, para), role, known=bool(knows), id=id)
+    return Node(text, title, Place(page, section, para), role, known=bool(knows), id=id, kept=text)
 
 
 def _put_beside(
@@ -253,21 +382,25 @@ def _put_beside(
 ) -> None:
     """Read what the person wrote into a search, with the passages beside it as nodes.
 
-    A reasoning names a passage by its place, which is also the key of the kept passages. One from
-    the time when they were not kept is taken from the map, and when it is not there any more, the
-    piece that was shown is all that is left of it.
+    A reasoning names a passage by its number, and one from an earlier version by its place. A
+    passage from the time when they were not kept is taken from the map, and when it is not there
+    any more, the piece that was shown is all that is left of it.
     """
     read = [(json.loads(packed), text, at) for _, text, at, packed in rows]
     pieces = [some for data, _, _ in read for some in data["beside"] + data["untouched"]]
     pieces = [(Place(**some["place"]), some) for some in pieces if some["place"]]
+    numbers = {some["node"] for _, some in pieces if some.get("node") is not None}
+    named = {id: _kept_node(store, person, "id = ?", (id,)) for id in numbers}
     kept: dict[Place, Node | None] = {}
-    for place, _ in pieces:
-        if place not in kept:
+    for place, some in pieces:
+        if place not in kept and named.get(some.get("node")) is None:
             where = "page = ? AND section = ? AND para = ?"
             values = (place.page, place.section, place.para)
             kept[place] = _kept_node(store, person, where, values)
     missing = {
-        place: None for place, some in pieces if not _has(kept[place], some["quote"])
+        place: None
+        for place, some in pieces
+        if named.get(some.get("node")) is None and not _has(kept[place], some["quote"])
     }  # asked for at once, because they can be on another computer
     found = map.passages(missing) if missing else {}
 
@@ -275,13 +408,16 @@ def _put_beside(
         if not some["place"]:
             return None
         place, quote = Place(**some["place"]), some["quote"]
+        known = named.get(some.get("node"))
         for i, node in enumerate(search.nodes):
-            if node.place == place and _has(node, quote):
+            if node.id == known.id if known else node.place == place and _has(node, quote):
                 return i
-        if _has(kept[place], quote):
+        if known:
+            node = known
+        elif _has(kept[place], quote):
             node = kept[place]
         elif _has(found.get(place), quote):
-            node = Node(found[place].text, some["title"], place)
+            node = Node(found[place].text, some["title"], place, kind=found[place].kind)
         else:
             gone = kept[place] is not None or not map.unsure(place)
             node = Node(quote, some["title"], place, gone=gone)
@@ -299,36 +435,94 @@ def _has(some: Node | Passage | None, quote: str) -> bool:
     return some is not None and quote in some.text
 
 
-def _check(map: "Joined", nodes: Sequence[Node]) -> None:
+def _check(map: "Joined", search: Search) -> None:
     """Mark each passage that does not stand at its place any more.
 
-    One that has more text there now, and still all that was kept, takes that text.
+    One that has a corrected or a longer text there now takes that text, and what the search says
+    of it goes with it. The store gets it with the next save.
     """
-    found = map.passages([node.place for node in nodes if node.place])
-    for node in nodes:
+    nodes = search.nodes[1:]
+    found = map.passages([node.place for node in nodes if node.place.para >= 0])
+    for i, node in enumerate(nodes, 1):
+        if node.place.para < 0:  # another passage took its place
+            node.gone = True
+            continue
         passage = found.get(node.place)
-        if passage is not None or not map.unsure(node.place):
-            node.gone = passage is None or node.text not in passage.text
-            if not node.gone:
-                node.text = passage.text
+        if passage is None:
+            node.gone = node.gone or not map.unsure(node.place)
+            continue
+        node.gone = not _likeness(node.text, passage.text)
+        if node.gone:
+            continue
+        node.kind = passage.kind
+        old, node.text = node.text, passage.text
+        if old == node.text:
+            continue
+        for need in node.needs:
+            need.words = _followed(need.words, old, node.text)
+        links = [link for some in search.nodes for need in some.needs for link in need.links]
+        for some in [*links, *(piece for made in search.reasonings for piece in made.beside)]:
+            if some.node == i:
+                some.quote = _followed(some.quote, old, node.text)
 
 
-def _moved(id: int, text: str, new: Mapping[int, tuple[str, str]]) -> int | None:
-    """Return the passage of the same page that has this text now, or the most of it."""
-    if id in new and new[id][1] == text:
-        return id
+def _letters(text: str) -> str:
+    """The letters and digits of a text alone, since most errors of reading are between them."""
+    return re.sub(r"[\W_]+", "", unicodedata.normalize("NFKD", text)).casefold()
+
+
+def _likeness(old: str, new: str) -> float:
+    """Return how much of its text a kept passage has in common with one that stands in the
+    source now, and 0 when they are two passages.
+
+    The same passage has nearly all of the kept text, with more around it perhaps, and no other
+    numbers. Neighbours are often alike, such as two exercises, and to take one for the other
+    would lose a text. So in doubt they are two.
+    """
+    if old == new:
+        return 1.0
+    if (table := boxes.readable(old)) != old and (part := _likeness(table, new)):
+        return part
+    a, b = _letters(old), _letters(new)
+    if a and (a == b or old in new):
+        return len(a) / len(b)
+    signs, now = len("".join(old.split())), len("".join(new.split()))
+    if len(a) < _SHORT or len(b) < _KEPT * len(a) or now < _KEPT * signs:
+        return 0.0
+    shared = end = more = 0  # `end` is that of the last run of letters in `a` that counts
+    for what, start, stop, first, last in SequenceMatcher(None, a, b, autojunk=False).get_opcodes():
+        if what == "equal" and stop - start >= _RUN:
+            if start - end > _CUT:
+                return 0.0
+            shared, end = shared + stop - start, stop
+        elif (
+            what == "replace"
+            and re.search(r"\d", a[start:stop])
+            and re.search(r"\d", b[first:last])
+        ):
+            return 0.0  # another number
+        elif 0 < start and stop < len(a):
+            more += last - first
+    # What came in between is spread over a longer text when only the same words are in it.
+    if shared < _KEPT * len(a) or len(a) - end > _CUT or more > len(a) / 2:
+        return 0.0
+    return shared / max(len(a), len(b))
+
+
+def _moved(id: int, text: str, new: Mapping[int, tuple[str, str]]) -> tuple[int, float] | None:
+    """Return the passage of the same page that has this text now, or else the most of it, and
+    how much that is.
+    """
     first = id // PARAS * PARAS
-    likeness = SequenceMatcher(None, b=text, autojunk=False)
-    best, most = None, 0.5  # below that it is another passage
-    for some in range(first, first + PARAS):
-        if some in new:
-            likeness.set_seq1(new[some][1])
-            shared = sum(block.size for block in likeness.get_matching_blocks())
-            if (part := shared / max(min(len(text), len(new[some][1])), 1)) > most and (
-                shared > len(text) / 3
-            ):
-                best, most = some, part
-    return best
+    there = [some for some in (id, *range(first, first + PARAS)) if some in new]
+    for some in there:
+        if new[some][1] == text:
+            return some, 1.0
+    best, most = None, 0.0
+    for some in there:
+        if (part := _likeness(text, new[some][1])) > most:
+            best, most = some, part
+    return None if best is None else (best, most)
 
 
 def follow(
@@ -337,55 +531,69 @@ def follow(
     """Give the kept passages the texts that the map has now, after a repair of its texts.
 
     `old` and `new` are what `source.wordings` said before and after it. A passage that did not
-    stand in the map as it was kept stays as it is. What the person wrote stays too.
+    stand in the map as it was kept stays as it is, and so does one that is not there any more. It
+    is put aside when another one gets its place. What the person wrote stays too.
     """
     with store.db as db:
-        for node, page, section, para, text in db.execute(
-            "SELECT id, page, section, para, text FROM node"
-        ).fetchall():
-            id = page * PARAS + para
-            if old.get(id) != (section, text) or (at := _moved(id, text, new)) is None:
+        rows = {
+            node: (Place(*place), text)
+            for node, *place, text in db.execute(
+                "SELECT id, page, section, para, text FROM node WHERE para >= 0"
+            )
+        }
+        # All moves first, because one passage often gets the place that another one leaves.
+        claims: dict[int, tuple[float, int]] = {}  # the best passage for each id, by likeness
+        for node, (place, text) in rows.items():
+            id = place.page * PARAS + place.para
+            if new.get(id) == (place.section, text):
+                claim = id, 2.0  # nothing takes a place from the one that stands there already
+            elif old.get(id) != (place.section, text) or (claim := _moved(id, text, new)) is None:
                 continue
-            now = new[at]
-            if (at, now) == (id, (section, text)):
-                continue
-            taken = db.execute(
-                "SELECT 1 FROM node WHERE page = ? AND section = ? AND para = ? AND id != ?",
-                (page, now[0], at % PARAS, node),
-            ).fetchone()
-            if taken:
-                continue
+            at, part = claim
+            claims[at] = max(claims.get(at, (0.0, 0)), (part, node))
+        moves = {
+            node: Place(at // PARAS, new[at][0], at % PARAS) for at, (_, node) in claims.items()
+        }
+        wanted = set(moves.values())
+        aside = {node for node, (place, _) in rows.items() if node not in moves and place in wanted}
+        changed: dict[int, tuple[Place, str]] = {}
+        for node, place in moves.items():
+            now = place, new[place.page * PARAS + place.para][1]
+            if now != rows[node]:
+                changed[node] = now
+        for node in aside | changed.keys():
+            db.execute("UPDATE node SET para = ? WHERE id = ?", (-node, node))
+        for node, (place, text) in changed.items():
             db.execute(
                 "UPDATE node SET section = ?, para = ?, text = ? WHERE id = ?",
-                (now[0], at % PARAS, now[1], node),
+                (place.section, place.para, text, node),
             )
-            for need, words in db.execute(
-                "SELECT id, words FROM need WHERE node = ?", (node,)
-            ).fetchall():
-                changed = mend.follow(words, text, now[1])
-                db.execute("UPDATE need SET words = ? WHERE id = ?", (changed, need))
-            for need, quote in db.execute(
-                "SELECT need, quote FROM link WHERE node = ?", (node,)
-            ).fetchall():
-                changed = mend.follow(quote, text, now[1])
-                db.execute(
-                    "UPDATE link SET quote = ? WHERE need = ? AND node = ?", (changed, need, node)
-                )
-        for number, packed in db.execute("SELECT id, read_with FROM reasoning").fetchall():
-            whole = json.loads(packed)
-            for row in whole["beside"] + whole["untouched"]:
-                if not (place := row["place"]):
-                    continue
-                id = place["page"] * PARAS + place["para"]
-                if id not in old or old[id][0] != place["section"]:
-                    continue
-                if (at := _moved(id, old[id][1], new)) is not None:
-                    row["quote"] = mend.follow(row["quote"], old[id][1], new[at][1])
-                    place["section"], place["para"] = new[at][0], at % PARAS
-            db.execute(
-                "UPDATE reasoning SET read_with = ? WHERE id = ?",
-                (json.dumps(whole, ensure_ascii=False), number),
-            )
+            _carry(db, node, rows[node][1], text)
+        at_place = {rows[node][0]: node for node in aside | changed.keys()}
+
+        def change(row: dict) -> None:
+            place = Place(**row["place"])
+            if row.get("node") is None:
+                node = at_place.get(place)
+                if node is not None and row["quote"] in rows[node][1]:
+                    row["node"] = node
+            if (node := row.get("node")) is not None:
+                if node not in changed:
+                    return
+                text, (now, wording) = rows[node][1], changed[node]
+            else:
+                id = place.page * PARAS + place.para
+                if id not in old or old[id][0] != place.section:
+                    return
+                text = old[id][1]
+                if (found := _moved(id, text, new)) is None:
+                    return
+                section, wording = new[found[0]]
+                now = Place(place.page, section, found[0] % PARAS)
+            row["quote"] = _followed(row["quote"], text, wording)
+            row["place"] = asdict(now)
+
+        _change_reasonings(db, change)
 
 
 def way(store: Store, parent: int | None, under: int | None) -> tuple[list[str], str]:
@@ -540,16 +748,21 @@ def place_of(store: Store, node: int) -> tuple[Place, str]:
     return Place(page, section, para), title
 
 
-def _packed(search: Search, some: Reasoning) -> str:
-    """Write down the passages beside a reasoning, by their places."""
+def _packed(
+    search: Search, some: Reasoning, numbers: Sequence[int], said: Callable[[int, str], str]
+) -> str:
+    """Write down the passages beside a reasoning, by their numbers and with the words that they
+    have in the store.
+    """
 
     def row(words: str, node: int | None, quote: str) -> dict:
         there = search.nodes[node] if node is not None else None
         return {
             "words": words,
             "title": there.title if there else "",
-            "quote": quote,
+            "quote": said(node, quote) if there else quote,
             "place": asdict(there.place) if there else None,
+            "node": numbers[node] if there else None,
         }
 
     beside = [row(piece.words, piece.node, piece.quote) for piece in some.beside]

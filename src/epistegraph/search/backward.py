@@ -259,7 +259,8 @@ class Node:
     """A passage of a source. Node 0 of a search is the question itself, without a place.
 
     `role` is one of `ROLES`. `known`: the person said that they know it. `gone`: the source
-    does not have it any more. `id` is its number in the store.
+    does not have it any more. `id` is its number in the store, and `kept` the text that the store
+    had when it was read from there. `kind` is that of its `Passage`, "" when it is not known.
     """
 
     text: str
@@ -270,6 +271,8 @@ class Node:
     known: bool = False
     gone: bool = False
     id: int | None = None
+    kept: str = ""
+    kind: str = ""
 
 
 @dataclass(slots=True)
@@ -420,11 +423,12 @@ class Search:
     def put(self, passage: Passage, role: str, known: Callable[[Place], bool]) -> int:
         """Return the position of a passage, which comes into the search when it is not there."""
         for i, some in enumerate(self.nodes):
-            if some.place == passage.place:
+            if some.place == passage.place and not some.gone:
                 some.role = some.role or role
                 return i
+        there = known(passage.place)
         self.nodes.append(
-            Node(passage.text, passage.title, passage.place, role, known=known(passage.place))
+            Node(passage.text, passage.title, passage.place, role, known=there, kind=passage.kind)
         )
         return len(self.nodes) - 1
 
@@ -691,10 +695,10 @@ class Searcher:
         for (node, need, (passage, quote, role, needs)), good in zip(choices, holds, strict=True):
             if not good:
                 continue
+            if any(search.nodes[i].place == passage.place for i in _above(search, node)):
+                continue  # it would rest on itself
             position = search.put(passage, role, self._known)
             there = search.nodes[position]
-            if position in _above(search, node):
-                continue  # it would rest on itself
             for some in needs:
                 words = _letters(some.words)
                 have = [_letters(other.words) for other in there.needs]
@@ -826,14 +830,19 @@ def _once(passages: Sequence[Passage]) -> list[Passage]:
 
 
 def _above(search: Search, node: int) -> set[int]:
-    """Return the passage and everything that rests on it."""
+    """Return the passage and everything that rests on it.
+
+    A passage that is there twice, with its old and its new text, counts as one.
+    """
     above, before = {0, node}, 0
     while len(above) > before:
         before = len(above)
+        places = {search.nodes[i].place for i in above - {0}}
         above |= {
             i
             for i, some in enumerate(search.nodes)
-            if any(link.node in above - {0} for need in some.needs for link in need.links)
+            if some.place in places
+            or any(link.node in above - {0} for need in some.needs for link in need.links)
         }
     return above
 
