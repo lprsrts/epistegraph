@@ -6,10 +6,11 @@ from types import SimpleNamespace
 import pytest
 from rich.console import Console
 from rich.style import Style
-from test_quotes import app, at_once, said  # noqa: F401
+from test_quotes import reader, said  # noqa: F401
 
-from epistegraph.screen import markdown, tables, tui
-from epistegraph.search.backward import Beside, Link, Need, Node, Reasoning, Search
+from epistegraph.screen import markdown, tables
+from epistegraph.screen import reader as reading
+from epistegraph.search.backward import Node
 from epistegraph.sources import far
 from epistegraph.sources.passage import Place
 
@@ -134,93 +135,72 @@ NOTES = 9 * 100000
 
 
 @pytest.fixture
-def note(app, monkeypatch):  # noqa: F811
-    """The app with a search in a Markdown file, and one in a text file."""
+def note(reader, monkeypatch):  # noqa: F811
+    """The reader with passages of a Markdown file, and one of a text file."""
     texts = [
         NOTE,
         "- take the **kinetic energy** $E$\n- divide",
         "unit | sign\n--- | ---\n**joule** | J\nwatt | W",
         "**as typed**",
     ]
-    search = Search("What is in it?")
-    for n, text in enumerate(texts, 1):
-        number = NOTES * (1 + n // 4) + n
-        search.nodes.append(Node(text, f"Waves, line {n}", Place(number, "Waves", 1)))
-    search.nodes[0].needs = [Need("", True, links=[Link(n, texts[n - 1]) for n in (1, 2, 3, 4)])]
-    app.search = search
+    reader.nodes = [
+        Node(text, f"Waves, line {n}", Place(NOTES * (1 + n // 4) + n, "Waves", 1))
+        for n, text in enumerate(texts, 1)
+    ]
     kinds = {9: "markdown", 18: "text"}
-    asked = []
+    reader.asked = []
 
     def source_of(place, _):
-        asked.append(place)
+        reader.asked.append(place)
         return None, SimpleNamespace(kind=kinds[place.page // 100000])
 
-    monkeypatch.setattr(tui, "source_of", source_of)
-    app.asked = asked
-    return app
+    monkeypatch.setattr(reading, "source_of", source_of)
+    return reader
 
 
-def shown_quote(app, node, quote):  # noqa: F811
-    return said(app._read(app.search.nodes[node], 80, 80, only=quote)).strip()
+def every(note):
+    return "\n".join(said(note.passage(node, 74, ())) for node in note.nodes)
 
 
 def test_only_a_markdown_file_is_read_as_one(note):
-    text = "".join(said(shown) for _, shown, _ in note._path_lines())
+    text = every(note)
     assert "de Broglie wave" in text and "**de Broglie" not in text
     assert "• take the kinetic energy" in text
     assert "**as typed**" in text
-    note._path_lines()
+    every(note)
     assert len(note.asked) == 2  # once for each source
 
 
 @pytest.mark.parametrize(
     ("node", "quote", "words"),
     [
-        (1, "Broglie** wave, see [the", "“Broglie wave, see the”"),
-        (1, "The **de", "“The de”"),
-        (1, "was ~~1923~~ *19", "“was 1923 19”"),
-        (2, "kinetic energy** $E$", "“kinetic energy $E$”"),
-        (4, "**as", "“**as”"),
-        (1, "not in it", "“not in it”"),
+        (1, "Broglie** wave, see [the", "Broglie wave, see the"),
+        (1, "The **de", "The de"),
+        (1, "was ~~1923~~ *19", "was 1923 19"),
+        (2, "kinetic energy** $E$", "kinetic energy $E$"),
+        (3, "joule** | J", "joule J"),
+        (4, "**as", "**as"),
+        (1, "not in it", "not in it"),
     ],
 )
-def test_a_quote_has_no_stray_signs(note, node, quote, words):
-    assert shown_quote(note, node, quote) == words
+def test_words_on_a_line_have_no_stray_signs(note, node, quote, words):
+    assert note.in_line(note.nodes[node - 1], quote) == words
 
 
-def test_a_quoted_row_of_a_table_has_the_names_of_the_columns(note):
-    shown = shown_quote(note, 3, "joule** | J")
-    assert "unit" in shown and "joule" in shown
-    assert not any(sign in shown for sign in ("watt", "“", "*", "|", "---"))
-
-
-def test_a_quote_is_underlined_where_it_stands(note):
-    shown = note._read(note.search.nodes[1], 80, 80, ["Broglie** wave, see [the *art"])
-    lines = [span for span in shown.spans if span.style == "underline"]
+def test_words_are_marked_where_they_stand(note):
+    mark = Style(underline=True)
+    shown = note.passage(note.nodes[0], 80, [("Broglie** wave, see [the *art", mark)])
+    lines = [span for span in shown.spans if span.style == mark]
     assert [shown.plain[span.start : span.end] for span in lines] == ["Broglie wave, see the art"]
 
 
 def test_a_dollar_sign_in_code_is_no_formula(note):
-    note._formulas = set()
-    note._read(note.search.nodes[1], 80, 80)
-    assert {some.latex for some in note._formulas} == {"a_1 * b_2 * c"}
+    note.passage(note.nodes[0], 80, ())
+    assert {some.latex for some in note.formulas} == {"a_1 * b_2 * c"}
 
 
-def test_what_is_beside_a_reasoning_and_not_used_is_short_and_whole(note):
-    note.search.reasonings = [Reasoning(1, "my words", beside=[Beside("words", 3, "watt | W")])]
-    text = "".join(said(shown) for _, shown, _ in note._path_lines())
-    assert "|" not in text.replace("│", "")
-
-
-def test_the_beginning_of_a_text_has_whole_rows():
-    text = "| unit | sign |\n| --- | --- |\n| joule | J |\n| watt | W |\n| volt | V |"
-    assert tui._beginning(text, 20).split("\n") == [*text.split("\n")[:2], "| joule | J | …"]
-    assert tui._beginning(text, 48).split("\n")[-1] == "| watt | W | …"
-    assert tui._beginning(text, 200) == text
-
-
-def test_the_other_computer_is_asked_once_what_its_sources_are(note, at_once):  # noqa: F811
-    for node in note.search.nodes[1:]:
+def test_the_other_computer_is_asked_once_what_its_sources_are(note):
+    for node in note.nodes:
         node.place = Place(node.place.page + far.FAR * far.PAGES, "Waves", 1)
     calls, is_away, kind = [], True, "text"
 
@@ -233,23 +213,18 @@ def test_the_other_computer_is_asked_once_what_its_sources_are(note, at_once):  
             far.FAR + 18: (SimpleNamespace(kind="text"), 1),
         }
 
-    note.desk._far = SimpleNamespace(cards=cards)
-    note._originals = None
-    note._path_lines()
+    there = SimpleNamespace(cards=cards)
+    every(note)
     assert not note.asked and not calls  # never while it draws
-    note._show_originals()
-    assert calls == [1] and not at_once
+    assert not note.ask_kinds(there) and note.unknown
     is_away = False
-    note._show_originals()
-    assert calls == [1, 1] and not at_once  # nothing looks different now
-    note._kinds, kind = {}, "markdown"
-    note._path_lines()
-    note._show_originals()
-    assert at_once == ["_draw"]
-    text = "".join(said(shown) for _, shown, _ in note._path_lines())
+    assert not note.ask_kinds(there) and not note.unknown  # nothing looks different now
+    note.kinds, kind = {}, "markdown"
+    every(note)
+    assert note.ask_kinds(there)
+    text = every(note)
     assert "**de Broglie" not in text and "**as typed**" in text
-    note._show_originals()
-    assert calls == [1, 1, 1] and at_once == ["_draw"]
+    assert not note.unknown
 
 
 @pytest.mark.parametrize("text", ["a ``\n`` b", "a\r\n- b\r`c`\r"])

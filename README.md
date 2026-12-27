@@ -29,12 +29,13 @@ epistegraph models setup               # asks before each download, --without-pd
 epistegraph add ~/books/*.pdf ~/dev/project
 ```
 
-The model that reads can use a plan that you already have, or a key:
+The model that reads can run on your own computer, or use a plan that you already have, or a key:
 
 ```bash
+epistegraph login ollama                           # the address of a server: ollama:MODEL
+epistegraph login openai                           # a key: openai:MODEL
+epistegraph login openai-chatgpt                   # a ChatGPT plan: openai-chatgpt:MODEL
 epistegraph set read_model claude-agent:MODEL      # the sign-in of Claude Code
-epistegraph login openai-chatgpt                   # or a ChatGPT plan: openai-chatgpt:MODEL
-epistegraph login anthropic                        # or a key: anthropic:MODEL
 ```
 
 `uv tool upgrade epistegraph` brings a newer version. The [website](https://epistegraph.com) shows the screen, and the [wiki](https://github.com/lprsrts/epistegraph/wiki) has a guide for each part, how the search works, and what was measured.
@@ -53,26 +54,28 @@ Type a question and press Enter. Type `/` for the commands. The closest one stay
 | `/models` | what each model does, where it runs, whether it works |
 | `/theme` | the colours of the screen, shown as you go through the list |
 
-`/help` shows the others and every key. In a search:
+`/help` shows the others, and `?` every key. Everything you ask grows one tree, and you read it in one column: what you came through stands above, the text that you read has a bar beside it, and below stands what its marked words lead to.
 
 | Key | What it does |
 | --- | --- |
-| Ctrl+P | turns between the path and the graph |
-| Right, Left | in the graph: opens and closes a passage |
-| Enter on an open phrase | pressed twice, looks for a passage that gives it |
-| Ctrl+R | writes your own reasoning about the chosen passage, or about the question |
-| Enter | opens the source: the page of a PDF or a wiki article in the browser, the line of any other file in Zed, VS Code, Cursor or Sublime Text |
-| any letter | starts a question about the chosen passage |
-| Ctrl+K | notes the chosen passage as known, or takes that back |
-| Ctrl+N | leaves the search, so that the next question starts a new one |
-| Ctrl+O | lists your searches |
-| Escape | closes a list, or stops the search. What was found until then is kept |
+| Space | reads on: to the next passage that you have not read, up to three deep, and at the end to a line for your own words |
+| Up, Down | choose other words of the text, or another line. In a long text they scroll |
+| Right | reads what stands below. On words without a passage, looks for one that gives it |
+| Left, Home | back up, and back to the question |
+| any letter | starts a question about the text that you read |
+| Tab | turns the line between a question and your own reasoning |
+| Enter | sends the line. When it is empty, opens the source: the page of a PDF or a wiki article in the browser, the line of any other file in Zed, VS Code, Cursor or Sublime Text |
+| Ctrl+K | notes the passage as known, or takes that back |
+| Ctrl+T | shows the whole tree. Type to find a text in it |
+| Ctrl+N | goes to the top, where the next question stands on its own |
+| Ctrl+O | lists your earlier questions |
+| Escape | clears the line, closes a list, or stops the search. What was found until then is kept |
 
-Every passage is a place to go on from, also one that stands beside your reasoning: ask about it, write about it, and do the same with the passages that this brings, as deep as you like. When you come back from a question, you are where you asked it.
+Every passage is a place to go on from, also one that stands beside your reasoning: ask about it, write about it, and do the same with the passages that this brings, as deep as you like. A search goes on when you walk away from it, and what it finds waits where you asked.
 
 A question can go on from what you see, so "why?" is enough. Everything you find is kept, and later searches build on it.
 
-The colours mean the same in every theme: one for the phrases that connect passages, one for what is missing, and one for what you wrote yourself. By default the screen takes the background and the colours of your terminal, also when it is transparent, and follows it when it turns dark or light. `/theme` changes that: choose one theme for always, or under `auto when dark` and `auto when light` one for each, such as `night` and `paper`, the colours of the owl.
+The colours mean the same in every theme: one for the words that lead to a passage, one for what is missing, and one for what you wrote yourself. By default the screen takes the background and the colours of your terminal, also when it is transparent, and follows it when it turns dark or light. `/theme` changes that: choose one theme for always, or under `auto when dark` and `auto when light` one for each, such as `night` and `paper`, the colours of the owl.
 
 In Ghostty and kitty, passages of a PDF file appear as they are printed, with their formulas. Other terminals show the text, where formulas are often broken. Enter opens the page.
 
@@ -149,7 +152,7 @@ epistegraph models start figures                    # start the container on the
 
 A model is tried before the change is kept. Vectors of two models cannot be compared, so a model that finds passages is first compared with some passages of your library. When it is the same model, nothing else happens. When it is another one, the library has to be embedded again. You are asked first, with about how long it takes, and you search with the old model until the new vectors are complete.
 
-The reading model is called through [Pydantic AI](https://github.com/pydantic/pydantic-ai) and is always named by you, there is no default. A key can also come from the variable of its provider, such as `ANTHROPIC_API_KEY`. Keys and sign-ins that you keep are in `~/.config/epistegraph/auth.json`, which only you can read. With a key each call costs money, and `ask` prints the tokens of every call. A Claude plan [may be used](https://code.claude.com/docs/en/legal-and-compliance) this way for yourself, not for a product for others. OpenAI [allows](https://developers.openai.com/siwc/token-sharing-open-source) its sign-in in open-source apps that run on your own computer.
+The reading model is called through [Pydantic AI](https://github.com/pydantic/pydantic-ai) and is always named by you, there is no default. Any provider that Pydantic AI knows will do, also a server on your own computer: `/login`, then `ollama` or `vllm`, asks for its address, and `/model` then lists the models that it has. Small models work, but they choose less well. Give the server a context of about 32,000 tokens. With less, Epistegraph notices and asks with fewer and shorter passages, so it finds less. A key or an address can also come from the variable of its provider, such as `OPENAI_API_KEY` or `OLLAMA_BASE_URL`. Keys and sign-ins that you keep are in `~/.config/epistegraph/auth.json`, which only you can read. With a key each call costs money, and `ask` prints the tokens of every call. A Claude plan [may be used](https://code.claude.com/docs/en/legal-and-compliance) this way for yourself, not for a product for others. OpenAI [allows](https://developers.openai.com/siwc/token-sharing-open-source) its sign-in in open-source apps that run on your own computer.
 
 ## A library on another computer
 
@@ -202,15 +205,20 @@ src/epistegraph/
   search/    from a question back to what it rests on
     backward.py    the search, with every prompt it uses
     trail.py       keeps searches, reasoning and what you know
+    tree.py        everything you asked and found as one tree, and the way through it
     desk.py        what the screen and the commands both do with a search
     compute.py     SymPy, behind a list of allowed names
   models/    what each model is for, where it runs, how it is asked
     jobs.py        the jobs, the models that can do them, and the way to each
     reading.py     the one place where a prompt is sent to the reading model
     manage.py      what `/models` does
+    providers.py   the providers and their models, as Pydantic AI knows them
     setup.py       what the first start offers
   screen/    what `epistegraph tui` shows
     tui.py         the screen and its keys
+    column.py      the texts of the tree in one column, and how one moves in them
+    overview.py    the whole tree at once
+    reader.py      a passage as it stands on the screen
     commands.py    the slash commands and their lists
     originals.py   passages as they are printed
     looks.py       the themes, and which colour means what

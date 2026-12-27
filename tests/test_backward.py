@@ -4,7 +4,7 @@ from dataclasses import replace
 
 import pytest
 
-from epistegraph.models.reading import Unreadable
+from epistegraph.models.reading import NoRoom, Unreadable
 from epistegraph.search.backward import Need, Search, Searcher, _above
 
 
@@ -77,13 +77,13 @@ def test_an_answer_without_json_is_asked_for_once_more(model_of):
     assert "I cannot say that." in model.prompts[1]
 
 
-def test_one_round_without_an_answer_does_not_end_the_search(model_of):
+def test_phrases_without_an_answer_are_asked_for_in_smaller_rounds(model_of):
     rests = {0: (1, 2, 3), 1: (4, 5, 6), 2: (7, 8, 9), 3: (10, 11, 12)}
     model = model_of(rests | dict.fromkeys(range(4, 13), ()))
     model.unreadable = lambda call: call in (5, 6)  # the round with the phrases 4 to 9
     search = run(model)
-    assert sorted(pages(search, search.path())) == [0, 1, 2, 3, 10, 11, 12]
-    assert search.note == "The model gave no answer for 6 phrases."
+    assert sorted(pages(search, search.path())) == list(range(13))
+    assert search.note == ""
 
 
 def test_rounds_without_an_answer_end_the_search_and_keep_what_was_found(model_of):
@@ -91,8 +91,10 @@ def test_rounds_without_an_answer_end_the_search_and_keep_what_was_found(model_o
     model.unreadable = lambda call: call > 6
     search = run(model)
     assert len(pages(search, search.path())) == 10
-    assert len(model.prompts) == 6 + 2 * 2  # two rounds, each asked twice
-    assert search.note == "The model gave no answer for 12 phrases."
+    # Each asked twice: a round with 6 phrases, with 3 and with 1, and the round after it with 1.
+    assert len(model.prompts) == 6 + 4 * 2
+    left = [need for _, need in search.open() if not need.looked]
+    assert search.note == f"The model gave no answer for {len(left)} phrases."
 
 
 def test_a_question_without_any_answer_is_an_error(model_of):
@@ -170,3 +172,71 @@ def test_a_passage_brings_its_kind(model_of):
     model = model_of({0: ()})
     model.passages[0] = replace(model.passages[0], kind="code")
     assert [node.kind for node in run(model).nodes] == ["", "code"]
+
+
+def test_a_passage_that_the_model_names_again_is_judged_once(model_of):
+    model = model_of({0: ()})
+    answer = model._answer
+
+    def answered(prompt):
+        said = answer(prompt)
+        return said | {"steps": said["steps"] * 6} if "steps" in said else said
+
+    model._answer = answered
+    search = run(model)
+    (judged,) = [prompt for prompt in model.prompts if "Judge each choice" in prompt]
+    assert "Choice 1." in judged and "Choice 2." not in judged
+    assert pages(search, search.path()) == [0]
+
+
+def small(model, most):
+    """Let the model refuse every prompt that is longer than `most` characters."""
+    answer, model.refused = model.ask, 0
+
+    def ask(prompt):
+        if len(prompt) > most:
+            model.refused += 1
+            raise NoRoom
+        return answer(prompt)
+
+    model.ask = ask
+    return model
+
+
+def test_a_model_with_little_room_finds_the_same(model_of):
+    wide = model_of({0: tuple(range(1, 7))} | {i: () for i in range(1, 7)})
+    everything = run(wide)
+    longest = max(wide.prompts, key=len)
+    assert "=== Phrase 2" in longest
+    model = small(model_of(wide.rests), len(longest) - 1)
+    search = run(model)
+    assert pages(search, search.path()) == pages(everything, everything.path())
+    assert 0 < model.refused <= 3  # it learns, and does not ask in vain every time
+    assert search.note == ""
+
+
+def test_long_passages_are_cut_for_a_model_with_little_room(model_of):
+    model = model_of({i: () for i in range(20)})
+    for passage in model.passages.values():
+        object.__setattr__(passage, "text", passage.text + " And more." * 150)
+    model.find = lambda *_: list(model.passages.values())
+    search = run(small(model, 12000))
+    assert pages(search, search.path()) == [0]
+
+
+def test_a_model_without_room_says_what_to_do(model_of):
+    with pytest.raises(NoRoom, match="larger context"):
+        run(small(model_of({0: ()}), 500))
+
+
+def test_a_choice_that_cannot_be_judged_does_not_lose_the_others(model_of):
+    model = model_of({0: (1, 2, 3), 1: (), 2: (), 3: ()})
+    answer = model.ask
+
+    def ask(prompt):
+        said = answer(prompt)
+        return "Hm." if "Judge each" in prompt and "Passage (Book, p. 2):" in prompt else said
+
+    model.ask = ask
+    search = run(model)
+    assert pages(search, search.path()) == [1, 3, 0]

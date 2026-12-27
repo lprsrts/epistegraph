@@ -20,7 +20,7 @@ from ..sources.map import Map
 from ..sources.passage import Passage, Place
 from ..store import Store
 from . import compute, trail
-from .backward import Need, Node, Search, Searcher, Sentence
+from .backward import Need, Node, Room, Search, Searcher, Sentence
 from .compute import Computation
 
 _CANDIDATES = 60  # passages that the reranker sorts anew
@@ -49,6 +49,7 @@ class Desk:
         there: Far | None = None,
     ) -> None:
         self._settings, self._person, self._ask = settings, person, ask
+        self._room = Room()
         self._finder, self._reranker, self._far = finder, reranker, there
         self.library: Library | None = None  # in which the next question is asked
         self._one_at_a_time = threading.Lock()  # so that two searches do not both start ssh
@@ -140,8 +141,8 @@ class Desk:
 
     def left(self) -> list[trail.Open]:
         """What is left to do in the searches of the chosen library."""
-        with self._open() as (map, store):
-            return trail.left(store, map, self._person, self.library.id if self.library else None)
+        with self._open() as (_, store):
+            return trail.left(store, self._person, self.library.id if self.library else None)
 
     def know(self, search: Search, node: Node) -> None:
         """Turn around whether the person knows a passage of a search."""
@@ -154,6 +155,13 @@ class Desk:
     def libraries(self) -> list[Library]:
         with self._open() as (_, store):
             return libraries.every(store)
+
+    def read_with(self, settings: config.Settings) -> None:
+        """Let the model of these settings read from the next question on. Nothing else changes: a
+        search that runs ends with the model that it has, and the connections stay.
+        """
+        self._ask, self._settings = reading.reader(settings), settings
+        self._room = Room()
 
     def remember(self) -> None:
         """Take the library that the person chose last."""
@@ -350,7 +358,7 @@ class Desk:
         def known(place: Place) -> bool:
             return trail.is_known(store, map, self._person, place)
 
-        return Searcher(self._ask, find, around, known, report, keep)
+        return Searcher(self._ask, find, around, known, report, keep, self._room)
 
 
 def _tell_away(search: Search, map: Joined) -> None:

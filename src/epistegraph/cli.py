@@ -268,12 +268,12 @@ def show_searches(person: str, words: Sequence[str], settings: config.Settings) 
 
 
 def login(provider: str, settings: config.Settings) -> None:
-    """Keep a key or a sign-in for `provider`, for the models named "provider:model".
+    """Keep a key, an address or a sign-in for `provider`, for the models "provider:model".
 
     A key is asked for without showing it. When standard input is not a terminal, the key is
     its first line.
     """
-    from .models import auth  # loaded only when used: it adds 0.4 s to the start
+    from .models import auth, providers  # loaded only when used: they add 0.4 s to the start
 
     kept = auth.Kept(settings.auth)
     if provider == auth.CHATGPT:
@@ -289,6 +289,13 @@ def login(provider: str, settings: config.Settings) -> None:
                 "Run `epistegraph login openai-chatgpt` again and allow it."
             )
         print(f"Signed in with ChatGPT. The sign-in is kept in {settings.auth}.")
+    elif auth.takes_key(provider) and providers.needs(provider) == "base_url":
+        said = "The address of the server, such as http://localhost:8080/v1: "
+        address = input(said).strip()
+        if not auth.is_address(address):
+            sys.exit("That is not an address, and nothing was kept.")
+        kept.put(provider, {"base_url": address})
+        print(f"The address for {provider} is kept in {settings.auth}.")
     elif auth.takes_key(provider):
         try:
             if sys.stdin.isatty():
@@ -996,7 +1003,7 @@ def main(argv: list[str] | None = None) -> None:
     signing.add_argument(
         "provider",
         metavar="PROVIDER",
-        help="as in provider:model, such as anthropic or openai-chatgpt",
+        help="as in provider:model, such as ollama or openai",
     )
     leaving = commands.add_parser("logout", help="remove what is kept for a provider")
     leaving.add_argument("provider", metavar="PROVIDER")

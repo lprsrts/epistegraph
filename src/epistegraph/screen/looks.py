@@ -89,6 +89,12 @@ def _contrast(one: Color, other: Color) -> float:
     return (high + 0.05) / (low + 0.05)
 
 
+def _inks(ground: Color, text: Color, soft: Color, mark: Color, came: Color) -> dict[str, str]:
+    """The colours of a passage as printed: `mark` lies behind chosen words, and `on` is theirs."""
+    named = {"ink": text, "soft": soft, "on": ground, "mark": mark, "came": came}
+    return {name: color.hex6 for name, color in named.items()}
+
+
 @dataclass(frozen=True, slots=True)
 class Look:
     """The styles of the texts, each made readable on the background and on the chosen line."""
@@ -103,7 +109,9 @@ class Look:
     good: Style
     bad: Style
     line: Style
-    ink: str  # the colour of formulas, as "#rrggbb"
+    mark: Style  # the chosen words
+    came: Style  # the words that led to the next text
+    inks: dict[str, str]  # for pictures as "#rrggbb", by the names above and those of `_inks`
     variables: dict[str, str]  # for the CSS
 
     @classmethod
@@ -134,6 +142,8 @@ class Look:
 
         soft = ground.blend(text, 0.6)
         line = color("line") if "line" in some else ground.blend(text, 0.28)
+        mark = readable(color("primary"))
+        came = ground.blend(mark, 0.4)
         return cls(
             text=style(text),
             soft=style(soft),
@@ -145,13 +155,17 @@ class Look:
             good=style(color("success")),
             bad=style(color("error")),
             line=Style(color=line.hex6),
-            ink=text.hex6,
+            mark=Style(color=ground.hex6, bgcolor=mark.hex6),
+            came=Style(color=text.hex6, bgcolor=came.hex6),
+            inks=_inks(ground, text, readable(soft), mark, came)
+            | {"link": readable(color("secondary")).hex6, "gap": readable(color("warning")).hex6},
             variables={
                 "chosen": chosen.hex6,
                 "near": ground.blend(chosen, 0.5).hex6,
                 "line": line.hex6,
                 "soft": readable(soft).hex6,
                 "key": readable(color("accent")).hex6,
+                "own": readable(color("own" if "own" in some else "success")).hex6,
                 "ground": ground.hex6,
             },
         )
@@ -183,7 +197,14 @@ class Look:
         def style(color: Color, bold: bool = False) -> Style:
             return Style(color=color.rich_color, bold=bold)
 
+        def shade(name: str) -> Color:
+            """The same as numbers, for a picture. What the terminal did not say is as usual."""
+            color = native(name)
+            known = terminal.palette.get(color.ansi) if color.ansi is not None else None
+            return known or (text if color.ansi == -1 else Color(*color.rgb))
+
         soft, line = ground.blend(text, 0.65), ground.blend(text, 0.28)
+        came = ground.blend(shade("primary"), 0.4)
         return cls(
             text=style(own),
             soft=style(soft),
@@ -195,13 +216,17 @@ class Look:
             good=style(native("success")),
             bad=style(native("error")),
             line=style(line),
-            ink=text.hex6,
+            mark=style(native("primary")) + Style(reverse=True),
+            came=Style(color=text.rich_color, bgcolor=came.rich_color),
+            inks=_inks(ground, text, soft, shade("primary"), came)
+            | {"link": shade("secondary").hex6, "gap": shade("warning").hex6},
             variables={
                 "chosen": chosen.hex6,
                 "near": ground.blend(chosen, 0.5).hex6,
                 "line": line.hex6,
                 "soft": soft.hex6,
                 "key": native("primary").hex,
+                "own": native("own").hex,
                 "ground": ground.hex6,
             },
         )

@@ -2,7 +2,6 @@
 
 import io
 
-import pytest
 from rich.console import Console
 from rich.style import Style
 from rich.text import Text
@@ -62,16 +61,11 @@ WORDY = """\
 | speed of light | celerity in the vacuum | metres each second | 299792458 |"""
 
 
-@pytest.mark.parametrize("quotes", [(), ("speed of light",)])
-def test_a_table_that_just_fits_loses_no_letter(quotes):
+def test_a_table_that_just_fits_loses_no_letter():
     (found,) = tables.find(WORDY)
-    pieces = [(WORDY.index(some), WORDY.index(some) + len(some)) for some in quotes]
     for room in range(20, 120):
         console = Console(width=room, file=io.StringIO(), color_system=None)
-        shown = tables.drawn(
-            Text(WORDY), found, room, Style(), lambda some: some, quotes=pieces, mark=Style()
-        )
-        console.print(shown)
+        console.print(tables.drawn(Text(WORDY), found, room, Style(), lambda some: some))
         seen = console.file.getvalue().split()
         assert {"coulomb", "1602176", "299792458", "celerity"} <= set(seen), room
 
@@ -116,34 +110,8 @@ def test_bars_that_are_no_table_stay():
         assert list(tables.find(text)) == []
 
 
-def lines_of(room=80, **given):
-    (found,) = tables.find(UNITS)
-    console = Console(width=room, file=io.StringIO(), color_system=None)
-    console.print(tables.drawn(Text(UNITS), found, room, Style(), lambda some: some, **given))
-    return [line.rstrip() for line in console.file.getvalue().splitlines()]
-
-
 def span(words):
     return UNITS.index(words), UNITS.index(words) + len(words)
-
-
-@pytest.mark.parametrize("quote", ["| joule | J | N⋅m |", "joule | J"])
-def test_a_quoted_row_comes_with_the_names_of_the_columns(quote):
-    said = "\n".join(lines_of(only=span(quote)))
-    assert "Symbol" in said and "joule" in said and "▸" not in said
-    assert "newton" not in said and "pascal" not in said
-
-
-def test_only_a_quoted_name_of_a_column_gives_the_whole():
-    assert lines_of(only=span("Symbol")) == lines_of()
-
-
-@pytest.mark.parametrize("room", [80, 18])
-def test_a_sign_stands_before_the_quoted_rows(room):
-    lines = lines_of(room, quotes=[span("joule | J")])
-    assert [line.split()[-1 if room < 80 else 1] for line in lines if "▸" in line] == ["joule"]
-    assert max(map(len, lines)) <= room
-    assert "▸" not in "".join(lines_of(room, quotes=[span(UNITS)]))
 
 
 def test_a_piece_of_a_table_on_one_line_is_its_words():

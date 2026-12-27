@@ -13,17 +13,29 @@ from .passage import Place
 
 _LINE = 11.5  # points of a page that become one line of the terminal
 
-# How many columns and rows of the terminal a picture takes, and the PNG file in base64.
-type Cutting = tuple[int, int, str]
+# How many columns and rows of the terminal a picture takes, the PNG file in base64, and the row of
+# each mark, -1 for one that is not found in the print.
+type Cutting = tuple[int, int, str, tuple[int, ...]]
+
+# A piece of a passage, with the colours of its letters, of what lies behind them and of a line
+# below them, each as "#rrggbb" or "".
+type Mark = tuple[str, str, str, str]
+
+# A figure: its number, the most columns and rows that it may take, and whether it is pale.
+type Sized = tuple[int, int, int, bool]
 
 
 @dataclass(frozen=True, slots=True)
 class Wanted:
-    """A passage to cut out, with the columns that it has. With `quote` only its lines are."""
+    """A passage to cut out, with the columns that it has. With `quote` only its lines are. `ink` is
+    the colour of the letters.
+    """
 
     place: Place
     columns: int
     quote: str = ""
+    ink: str = "#ffffff"
+    marks: tuple[Mark, ...] = ()
 
 
 def cut(
@@ -32,12 +44,11 @@ def cut(
     sources: Path,
     python: Path,
     cell: tuple[int, int],
-    ink: str,
 ) -> dict[Wanted, Cutting]:
     """Cut out passages of one source, or quotes from them.
 
-    `cell` is the size of a sign in pixels and `ink` the colour of the letters. A passage that has
-    no page, or whose file is gone, is not in the result.
+    `cell` is the size of a sign in pixels. A passage that has no page, or whose file is gone, is
+    not in the result.
     """
     try:
         folder, card = link.source_of(asked[0].place, sources)
@@ -53,29 +64,30 @@ def cut(
     for some in asked:
         if some.place in spans and (boxes := _boxes(blocks, *spans[some.place])):
             there.append(some)
-            form = {"line": _LINE, "cell": list(cell), "columns": some.columns, "ink": ink}
+            form = {"line": _LINE, "cell": list(cell), "columns": some.columns, "ink": some.ink}
             page = some.place.page % source.PAGES
             lines.append({"page": page, "boxes": boxes, "quote": some.quote, **form})
+            lines[-1]["marks"] = some.marks
     made = zip(there, _run(python, file, lines), strict=False)
     return {some: cutting for some, cutting in made if cutting}
 
 
 def cut_figures(
-    asked: Sequence[tuple[int, int, int]],
+    asked: Sequence[Sized],
     file: Path,
     sources: Path,
     python: Path,
     cell: tuple[int, int],
     ink: str,
-) -> dict[tuple[int, int, int], Cutting]:
-    """Cut out figures, each by its number with the most columns and rows that it may take.
+) -> dict[Sized, Cutting]:
+    """Cut out figures, in the ink of the letters.
 
     `file` has the figures. One whose source is gone or was read anew is not in the result.
     """
-    spots = figures.spots(file, [id for id, _, _ in asked])
-    waiting: dict[Path, list[tuple[tuple[int, int, int], dict]]] = {}
+    spots = figures.spots(file, [id for id, *_ in asked])
+    waiting: dict[Path, list[tuple[Sized, dict]]] = {}
     for some in dict.fromkeys(asked):
-        id, columns, rows = some
+        id, columns, rows, pale = some
         if id not in spots:
             continue
         number, n, read = spots[id]
@@ -88,7 +100,7 @@ def cut_figures(
         except (OSError, ValueError, IndexError):
             continue
         form = {"line": _LINE, "cell": list(cell), "columns": columns, "rows": rows, "ink": ink}
-        line = {"page": block.page, "figure": block.box, **form}
+        line = {"page": block.page, "figure": block.box, "pale": pale, **form}
         waiting.setdefault(printed, []).append((some, line))
     found = {}
     for printed, some in waiting.items():
@@ -112,8 +124,9 @@ def _run(python: Path, file: Path, lines: list[dict]) -> list[Cutting | None]:
         return []
     made: list[Cutting | None] = []
     for line in done.stdout.splitlines():
-        across, down, png = line.split() if line else (0, 0, "")
-        made.append((int(across), int(down), png) if png else None)
+        across, down, png, *rows = line.split() if line else (0, 0, "")
+        at = tuple(map(int, rows[0].split(","))) if rows else ()
+        made.append((int(across), int(down), png, at) if png else None)
     return made
 
 

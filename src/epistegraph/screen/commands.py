@@ -34,8 +34,7 @@ _LOOKS = {
     "paper": "light, the same by day",
     looks.TERMINAL: "the background and the colours of your terminal",
 }
-_LIKELY = ("anthropic", "openai", "google")  # shown also when nothing is kept for them
-_OTHERS = ("mistral", "groq", "deepseek", "xai", "cerebras", "cohere", "moonshotai", "zai")
+_ANOTHER = "another provider"  # the last line of the models
 
 
 @dataclass(frozen=True, slots=True)
@@ -58,9 +57,10 @@ class Commands:
     def __init__(self, app: "Tui") -> None:
         self._app = app
         self.every = [
-            Command("new", "leave this search and start another", app.action_new),
-            Command("searches", "open an earlier search", self.searches),
-            Command("open", "see what is still open in all your searches", self.open),
+            Command("new", "go to the top, for a question of its own", app.action_new),
+            Command("tree", "see the whole tree, and find a text in it", app.action_overview),
+            Command("searches", "go to an earlier question", self.searches),
+            Command("open", "see what is still open below all your questions", self.open),
             Command("library", "choose what is searched, or make a library", self.library),
             Command(
                 "reason",
@@ -72,8 +72,6 @@ class Commands:
                 "integrals, equations and more, in words or LaTeX",
                 app.start_sum,
             ),
-            Command("path", "show the passages in reading order", lambda: app.show_as(True)),
-            Command("graph", "show what each passage rests on", lambda: app.show_as(False)),
             Command("model", "choose the model that selects the passages", self.model),
             Command("setup", "put what is needed on this computer", self.setup),
             Command("models", "see and change every model, and where it runs", self.every_model),
@@ -469,6 +467,9 @@ class Commands:
         now = self._app.settings.read_model
 
         def done(name: str) -> None:
+            if name == _ANOTHER:
+                self.login()
+                return
             provider = name.partition(":")[0]
 
             def look() -> str:
@@ -478,12 +479,22 @@ class Commands:
                 return auth.model_uses(dataclasses.replace(self._app.settings, read_model=name))
 
             def then(uses: str) -> None:
-                self._save("read_model", name, back)
-                self._app.say(f"{name} from the next question on: {uses}.")
+                config.keep("read_model", name)
+                self._app.take_model()
+                if back:
+                    back()
+                variable = config.variable_of("read_model")
+                bare = name.partition(":")[2]
+                if config.origins()["read_model"] == variable:
+                    said = f"Kept, but {variable} is set, and wins over it."
+                elif uses.startswith("nothing found"):
+                    said = f"{bare} is chosen, but cannot be used yet: {uses}."
+                else:
+                    said = f"Ready. Your next question uses {bare}."
+                self._app.say(said)
                 if uses.startswith("nothing found, run `epistegraph login"):
                     self._provider(provider)
 
-            self._app.say(f"Looking whether {name} can be used …")
             self._app.later(look, then)
 
         self._soon(
@@ -694,29 +705,34 @@ class Commands:
 
     def login(self) -> None:
         def look() -> list[Choice]:
-            from ..models import auth  # loaded only when used: it adds 0.4 s to the start
+            from ..models import auth, providers  # loaded only when used: they take a moment
 
             kept = auth.Kept(self._app.settings.auth).read()
-            choices = [
-                Choice(auth.CHATGPT, "ChatGPT", "sign in with your plan, in the browser"),
-                Choice("claude-agent", "Claude", "the sign-in of Claude Code is used"),
-            ]
-            choices += [
-                Choice(some, some, "an API key")
-                for some in (*_LIKELY, *_OTHERS)
-                if _installed(some)
-            ]
-            return [
-                dataclasses.replace(some, detail=f"{some.detail} · kept")
-                if some.value in kept
-                else some
-                for some in choices
-            ]
+            says = {"api_key": "an API key", "base_url": "the address of its server"}
+            choices = []
+            for name in providers.every():
+                about = says.get(providers.needs(name))
+                if name == auth.CHATGPT:
+                    about = "sign in with your plan, in the browser"
+                elif name in auth.OWN:
+                    about = "the sign-in of its own program is used"
+                if about:
+                    has = " · kept" if name in kept else ""
+                    choices.append(Choice(name, name, f"{about}{has}"))
+            return sorted(choices, key=lambda some: some.value not in kept)
 
-        self._soon(Picker("Sign in with whom?", self._provider, free=self._provider), look)
+        self._soon(
+            Picker(
+                "Which provider?",
+                self._provider,
+                free=self._provider,
+                loading="Looking which there are …",
+            ),
+            look,
+        )
 
     def _provider(self, provider: str) -> None:
-        from ..models import auth
+        from ..models import auth, providers
 
         kept = auth.Kept(self._app.settings.auth)
         if provider == auth.CHATGPT:
@@ -739,6 +755,18 @@ class Commands:
             self._app.later(lambda: auth.chatgpt(kept, show=show), signed)
         elif provider in auth.OWN:
             self._app.say(f"Run `{auth.OWN[provider]}` in another terminal. Its sign-in is used.")
+        elif auth.takes_key(provider) and providers.needs(provider) == "base_url":
+
+            def reach(address: str) -> None:
+                if not auth.is_address(address.strip()):
+                    self._app.say("That is not an address, and nothing was kept.")
+                    return
+                kept.put(provider, {"base_url": address.strip()})
+                self._app.take_model()
+                self.model()
+
+            title = f"The address of {provider}, such as http://localhost:8080/v1"
+            self._app.pick(Picker(title, reach, free=reach))
         elif auth.takes_key(provider):
 
             def put(key: str) -> None:
@@ -746,8 +774,8 @@ class Commands:
                     self._app.say("That is not a key, and nothing was kept.")
                     return
                 kept.put(provider, {"api_key": key.strip()})
-                self._app.reopen()
-                self._app.say(f"The key for {provider} is kept.")
+                self._app.take_model()
+                self.model()
 
             title = f"The API key for {provider}, it is not shown"
             self._app.pick(Picker(title, put, free=put, secret=True))
@@ -767,10 +795,11 @@ class Commands:
 
             self._sure(f"Remove what is kept for {provider}?", "you can sign in again", sure)
 
+        says = {"base_url": "an address", "api_key": "a key", "refresh_token": "a sign-in"}
         choices = [
-            Choice(name, name, "a key" if "api_key" in entry else "a sign-in")
+            Choice(name, name, next(about for some, about in says.items() if some in entry))
             for name, entry in kept.read().items()
-            if "api_key" in entry or "refresh_token" in entry
+            if any(some in entry for some in says)
         ]
         self._app.pick(Picker("Remove which one?", drop, choices, none="Nothing is kept."))
 
@@ -932,7 +961,10 @@ class Commands:
         choices = []
         if app.search and app.search.steps:
             about = f"{count(app.search.calls, 'call')} to the model"
-            choices.append(Choice(self._last_steps, "This search", about))
+            choices.append(Choice(self._last_steps, "The last search", about))
+        if app.reader.originals is None:
+            about = "as plain text here. Ghostty and kitty show them as printed"
+            choices.append(Choice(lambda: None, "Passages", about))
         if app.job:
             choices.append(Choice(self._last_job, app.job.title, app.job.state()))
 
@@ -966,22 +998,11 @@ class Commands:
 
     def help(self) -> None:
         keys = [
-            ("/", "every command; the closest one is on top"),
-            ("Tab", "take the chosen command into the composer"),
-            ("Space", "tick a source, or open a folder"),
-            ("Up, Down", "move in a list, or go up to the passages"),
-            ("Ctrl+P", "switch between reading order and graph"),
-            ("Right, Left", "in the graph: open and close a passage"),
-            ("Right on a phrase", "look for the passage that gives it"),
-            ("Enter", "open the source of a passage at its place"),
-            ("Ctrl+R", "write your own reasoning about the passage or question"),
+            *self._app.every_key(),
+            ("Tab", "in a list: take the chosen command into the line"),
+            ("Space", "in a list: tick a source, or open a folder"),
+            ("PgUp, PgDn", "scroll"),
             ("/compute", "compute an integral, an equation and more"),
-            ("Typing on a passage", "ask about that passage"),
-            ("Ctrl+K", "note that you know a passage, or take it back"),
-            ("Ctrl+N", "start a new search"),
-            ("Ctrl+O", "your earlier searches"),
-            ("Escape", "go back, or stop the search"),
-            ("Ctrl+Q", "leave"),
         ]
         choices = [Choice(None, key, about) for key, about in keys]
         self._app.pick(Picker("Keys", lambda _: None, choices))
@@ -995,15 +1016,6 @@ def _size(card: source.Card) -> str:
     return count(card.pages, source.unit(card.kind))
 
 
-def _installed(provider: str) -> bool:
-    from ..models import auth
-
-    try:
-        return auth.takes_key(provider)
-    except Exception:
-        return False
-
-
 def _hosts() -> list[str]:
     """The names in the ssh settings of the person, without patterns."""
     try:
@@ -1015,38 +1027,20 @@ def _hosts() -> list[str]:
 
 
 def _models(settings: config.Settings, now: str | None) -> list[Choice]:
-    """The models of the providers that can be used, and after them those that need a sign-in."""
-    from typing import get_args
+    """The models of the providers that can be used now, and a way to another one."""
+    from ..models import auth, providers  # loaded only when used: they take a moment
 
-    from pydantic_ai.models import KnownModelName
-
-    from ..models import auth  # loaded only when used: it adds 0.4 s to the start
-
-    known: dict[str, list[str]] = {}
-    for name in get_args(getattr(KnownModelName, "__value__", KnownModelName)):
-        provider, _, bare = name.partition(":")
-        known.setdefault(provider, []).append(bare)
-    # These two run the models of another provider, and Pydantic AI lists no names for them.
-    known["claude-agent"] = known.get("anthropic", [])
-    known[auth.CHATGPT] = known.get("openai", [])
     says = {
         "sign-in": "with your sign-in",
         "own": "with what is on this computer",
         "key": "with your key",
-        None: "needs /login",
+        "address": "on your server",
     }
-    ready, others = [], []
-    for provider in ("claude-agent", auth.CHATGPT, *_LIKELY, *_OTHERS):
-        try:
-            where = auth.found(provider, auth.Kept(settings.auth))
-        except Exception:
-            continue  # its package is not installed
-        if where is None and provider not in (*_LIKELY, auth.CHATGPT):
-            continue
-        rows = [
-            Choice(f"{provider}:{bare}", f"{provider}:{bare}", says[where])
-            for bare in sorted(known.get(provider, []), reverse=True)
-        ]
-        (ready if where else others).extend(rows)
+    found = [
+        Choice(f"{provider}:{bare}", f"{provider}:{bare}", says[where])
+        for provider, where, names in providers.ready(auth.Kept(settings.auth))
+        for bare in names
+    ]
     first = [Choice(now, now, "chosen now")] if now else []
-    return first + [some for some in ready + others if some.value != now]
+    last = Choice(_ANOTHER, _ANOTHER, "with a key, a sign-in or the address of a server")
+    return [*first, *(some for some in found if some.value != now), last]

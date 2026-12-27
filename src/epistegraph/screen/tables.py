@@ -1,8 +1,8 @@
 """Shows tables, which passages have as Markdown, with their columns below each other."""
 
 import re
-from collections.abc import Callable, Iterator, Sequence
-from dataclasses import dataclass, replace
+from collections.abc import Callable, Iterator
+from dataclasses import dataclass
 
 from rich.box import SIMPLE_HEAD
 from rich.console import Console, Group, RenderableType
@@ -15,7 +15,6 @@ from rich.text import Text
 _ROW = re.compile(r"^[ \t]*\|.*\|[ \t]*$", re.MULTILINE)
 _LINE = re.compile(r"[ \t]*\|(?:[ \t]*:?-+:?[ \t]*\|)+[ \t]*$")
 _BORDER = re.compile(r"(?<!\\)\|")
-_MARK = "▸"
 _BETWEEN = 3  # columns of the terminal from one column of a table to the next
 
 _RULER = Console(width=10_000, color_system=None)  # tells how wide a cell would like to be
@@ -74,27 +73,16 @@ def drawn(
     room: int,
     line: Style,
     shown: Callable[[Text], RenderableType],
-    only: Span | None = None,
-    quotes: Sequence[Span] = (),
-    mark: Style | None = None,
 ) -> RenderableType:
     """Return a table of the text `words`. `shown` makes of a cell what stands on the screen.
 
-    Without the room for the longest word of each column, each row stands as a list of them. With
-    `only`, a piece of the text, there are only the rows that it touches. When some of the rows are
-    from the `quotes`, a sign with the style `mark` stands before them.
+    Without the room for the longest word of each column, each row stands as a list of them.
     """
-    if only and (some := [row for row in found.rows if _touches(row, only)]):
-        found = replace(found, rows=some)
-    marked = [any(_touches(row, quote) for quote in quotes) for row in found.rows]
-    is_marked = any(marked) and not all(marked)
-    signs = [Text(_MARK if some else " ", mark or line) for some in marked]
 
     def cell(span: Span) -> Text:
         some = words[slice(*span)] if span[0] < span[1] else Text()
         return _joined(some, r"\|", "|")
 
-    room -= 2 * is_marked
     many = max(map(len, (found.head, *found.rows)))
     heads = [cell(some) for some in found.head]
     heads += [Text() for _ in range(many - len(heads))]
@@ -107,7 +95,7 @@ def drawn(
     left = room - sum(least) - _BETWEEN * (many - 1)
     if left < 0:
         lines: list[RenderableType] = []
-        for row, sign in zip(found.rows, signs, strict=True):
+        for row in found.rows:
             entries: list[RenderableType] = []
             for n, some in enumerate(row):
                 if some[0] < some[1]:
@@ -115,20 +103,16 @@ def drawn(
                     entry.stylize("bold")
                     entry.append(": ") if entry else None
                     entries.append(shown(entry.append_text(cell(some))))
-            lines += [_beside(sign, Group(*entries))] if is_marked else entries
+            lines += entries
             lines.append(Text())
         return Group(*title, *(lines[:-1] or [name for name, *_ in columns]))
     widths = _shared(left, least, most)
     table = Table(box=SIMPLE_HEAD, border_style=line, pad_edge=False, show_edge=False)
     for n, (name, *_) in enumerate(columns):
-        with_sign = is_marked and not n
-        name = _beside(Text(" "), name) if with_sign else name
-        table.add_column(name, width=widths[n] + 2 * with_sign)
-    for row, sign in zip(cells, signs, strict=True):
-        if is_marked:
-            row[0] = _beside(sign, row[0])
+        table.add_column(name, width=widths[n])
+    for row in cells:
         table.add_row(*row)
-    return Group(*title, Constrain(table, room + 2 * is_marked))
+    return Group(*title, Constrain(table, room))
 
 
 def _shared(left: int, least: list[int], most: list[int]) -> list[int]:
@@ -141,16 +125,6 @@ def _shared(left: int, least: list[int], most: list[int]) -> list[int]:
         widths[min(short, key=widths.__getitem__)] += 1
         left -= 1
     return widths
-
-
-def _beside(sign: Text, inner: RenderableType) -> Table:
-    both = Table.grid(padding=(0, 1, 0, 0))
-    both.add_row(sign, inner)
-    return both
-
-
-def _touches(row: Sequence[Span], piece: Span) -> bool:
-    return bool(row) and row[0][0] < piece[1] and piece[0] < max(row[-1][1], row[0][0] + 1)
 
 
 def _joined(words: Text, old: str, new: str) -> Text:

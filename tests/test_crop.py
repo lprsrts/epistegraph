@@ -289,7 +289,7 @@ def source_of_a_file(tmp_path, monkeypatch):
 
     def ask(*quotes: str) -> list[Image.Image | None]:
         asked = [Wanted(place, 90, quote) for quote in quotes]
-        made = cuttings.cut(asked, tmp_path, tmp_path, sys.executable, (10, 21), "#ffffff")
+        made = cuttings.cut(asked, tmp_path, tmp_path, sys.executable, (10, 21))
         return [
             Image.open(io.BytesIO(base64.b64decode(made[some][2]))).getchannel("A")
             if some in made
@@ -307,3 +307,27 @@ def test_the_program_is_told_the_quote_and_what_is_an_equation(source_of_a_file)
     assert [len(bands(ink)) for ink in (whole, line, both)] == [4, 1, 2]
     # The number of the equation is not in the quote, but an equation is never cut apart.
     assert strongest(both, bands(both)[1], 268, 295) > 200
+
+
+def test_marked_words_get_their_colours_and_say_their_row(page):
+    marks = [
+        ["wave properties", "#ff0000", "", "#ff0000"],
+        ["wavelength of a particle can be expressed as", "#000000", "#ffd800", ""],
+        ["is nowhere on this page at all", "#00ff00", "", ""],
+    ]
+    *_, png, rows = crop.passage(page, 1, BOXES[:1], marks=marks, **FORM)
+    picture = Image.open(io.BytesIO(base64.b64decode(png)))
+    assert rows == "1,2,-1"
+    seen = {color[:3] for _, color in picture.getcolors(1 << 20) if color[3] > 250}
+    assert {(255, 0, 0), (255, 216, 0)} <= seen
+    assert (0, 255, 0) not in seen
+    plain = Image.open(io.BytesIO(base64.b64decode(crop.passage(page, 1, BOXES[:1], **FORM)[2])))
+    assert plain.size == picture.size  # so that another choice moves nothing
+    first = (0, 0, plain.width, 20)
+    assert plain.crop(first).tobytes() == picture.crop(first).tobytes()
+
+
+def test_words_over_two_lines_are_marked_on_both(page):
+    signs = [(1, (0, 0, WIDE, HIGH), (0, 0))]
+    ((one, other),) = crop.places(page, signs, ["show wave properties. The wavelength"])
+    assert one[1] < other[1] and other[0] < one[0]

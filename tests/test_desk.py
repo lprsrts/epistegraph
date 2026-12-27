@@ -1,10 +1,12 @@
 """A question can be asked about any passage on the screen, and is found again below it."""
 
 from contextlib import contextmanager
+from dataclasses import replace
 
 import pytest
 
 from epistegraph.config import Settings
+from epistegraph.search import desk as desk_module
 from epistegraph.search.desk import Desk
 from epistegraph.store import Store
 
@@ -151,3 +153,12 @@ def test_a_passage_is_marked_as_known_and_not_followed(desk):
     second = desk.ask("Why again?", quiet)
     assert second.nodes[1].known
     assert [need.looked for _, need in second.open()] == [False]
+
+
+def test_another_model_reads_the_next_question(tmp_path, library, model_of, monkeypatch):
+    desk = Stubbed(tmp_path, library, model_of({0: ()}))
+    before = desk._ask
+    settings = replace(desk._settings, read_model="test:other")
+    monkeypatch.setattr(desk_module.reading, "reader", lambda some: some.read_model)
+    desk.read_with(settings)
+    assert desk._ask == "test:other" != before and desk._settings is settings

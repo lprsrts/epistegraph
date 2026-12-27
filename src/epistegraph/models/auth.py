@@ -1,9 +1,9 @@
-"""The keys and the sign-ins of the model providers.
+"""The keys, the addresses and the sign-ins of the model providers.
 
-`login` keeps them in one file that only its owner can read. A provider that takes a key gets the
-kept key when the environment has none. The sign-in with ChatGPT is made in the browser with the
-parts of Pydantic AI and is kept in the same file. Claude Code and the Codex CLI keep their own
-sign-ins, and Pydantic AI uses them without this module.
+`login` keeps them in one file that only its owner can read. A provider that takes a key or the
+address of a server gets the kept one when the environment has none. The sign-in with ChatGPT is
+made in the browser with the parts of Pydantic AI and is kept in the same file. Claude Code and the
+Codex CLI keep their own sign-ins, and Pydantic AI uses them without this module.
 """
 
 import asyncio
@@ -17,11 +17,12 @@ import webbrowser
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.models import Model, infer_model
 from pydantic_ai.models.openai import OpenAIResponsesModel
-from pydantic_ai.providers import infer_provider, infer_provider_class
+from pydantic_ai.providers import Provider, infer_provider, infer_provider_class
 from pydantic_ai.providers.openai_chatgpt import (
     OpenAIChatGPTCredentials,
     OpenAIChatGPTCredentialSource,
@@ -39,9 +40,10 @@ OWN = {"claude-agent": "claude auth login", "openai-codex": "codex login"}
 class Kept:
     """What `login` keeps: one JSON file that only its owner can read.
 
-    The file holds one entry for each provider: `{"api_key": ...}` for a key, and for the sign-in
-    with ChatGPT `host_id`, a name for this installation that OpenAI asks for, and every field of
-    the credentials.
+    The file holds one entry for each provider: `{"api_key": ...}` for a key,
+    `{"base_url": ...}` for the address of a server, also both, and for the sign-in with ChatGPT
+    `host_id`, a name for this installation that OpenAI asks for, and every field of the
+    credentials.
     """
 
     def __init__(self, path: Path) -> None:
@@ -223,14 +225,49 @@ def key(provider: str, kept: Kept) -> str | None:
     return entry["api_key"]
 
 
+def is_address(text: object) -> bool:
+    """Say whether `text` can be the address of a server."""
+    if not is_key(text):
+        return False
+    parts = urlsplit(text)
+    return parts.scheme in ("http", "https") and bool(parts.hostname)
+
+
+def _given(name: str, kept: Kept) -> dict[str, str]:
+    """What is kept for a provider, as its class takes it."""
+    given = {"api_key": mine} if (mine := key(name, kept)) else {}
+    address = kept.get(name).get("base_url")
+    if address is not None:
+        if not is_address(address):
+            raise UserError(
+                f"The address for {name} in {kept.path} cannot be used. "
+                f"Run `epistegraph login {name}` again."
+            )
+        given["base_url"] = address
+    return given
+
+
+def provider(name: str, kept: Kept) -> Provider[Any]:
+    """Return the provider with what is kept for it, or with what Pydantic AI finds by itself.
+
+    Raises `UserError` when there is neither.
+    """
+    try:
+        return infer_provider(name)
+    except UserError:
+        if not (given := _given(name, kept)):
+            raise
+        return _class(name)(**given)
+
+
 def found(provider: str, kept: Kept) -> str | None:
-    """Say what a call to `provider` would use: "sign-in", "own", "key" or None.
+    """Say what a call to `provider` would use: "sign-in", "own", "key", "address" or None.
 
     "sign-in" is the kept sign-in with ChatGPT. "own" is what Pydantic AI finds by itself: the
     environment variables of the provider, or the sign-in of Claude Code or of the Codex CLI. For
     some providers an address alone in the environment is enough, and then a kept key is not
-    used. Whether Claude Code is signed in is not looked at. "key" is the kept key. None means
-    that there is nothing.
+    used. Whether Claude Code is signed in is not looked at. "key" is the kept key, and "address"
+    that of a server. None means that there is nothing.
 
     Raises `UserError` as `key` does.
     """
@@ -240,7 +277,8 @@ def found(provider: str, kept: Kept) -> str | None:
     try:
         infer_provider(provider)
     except UserError:
-        return "key" if key(provider, kept) else None
+        given = _given(provider, kept)
+        return "address" if "base_url" in given else "key" if given else None
     return "own"
 
 
@@ -261,9 +299,9 @@ def model(name: str, kept: Kept) -> Model | str:
         source = ChatGPT(kept)
         return OpenAIResponsesModel(bare, provider=OpenAIChatGPTProvider(credential_source=source))
     where = found(provider, kept)
-    if where == "key":
-        mine = key(provider, kept)
-        return infer_model(name, provider_factory=lambda known: _class(known)(api_key=mine))
+    if where in ("key", "address"):
+        given = _given(provider, kept)
+        return infer_model(name, provider_factory=lambda known: _class(known)(**given))
     if where is None and takes_key(provider):
         raise UserError(
             f"Nothing found for {provider}: set the environment variable of the provider, "
@@ -285,6 +323,8 @@ def model_uses(settings: config.Settings) -> str:
         return "uses the kept sign-in"
     if where == "key":
         return "uses the kept key"
+    if where == "address":
+        return "uses the server at the kept address"
     if where == "own":
         return f"uses the sign-in of its own program (`{own}`)" if own else "uses the environment"
     if own:

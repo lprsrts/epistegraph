@@ -19,9 +19,14 @@ size. An equation in which it begins or ends is whole, and what stands beside it
 its last line is pale. When it is there but nobody can say where, the whole passage is the answer,
 and when its letters are not in what would be cut out, there is no picture.
 
+With "marks", pieces of the passage each with three colours or "", the letters of a piece get the
+first one, the second lies behind them and the third is a line below them. The answer then ends with
+the row of each piece, from 0 and with commas between, -1 for one that is not found, as in a scan.
+
 An object with "figure", the box of a figure, asks for it in the size of the text, with no more than
 the given columns and rows. A drawing on white paper loses the paper and gets the ink of the
 letters, and on a dark screen its colours are turned from dark to light. A photo stays as it is.
+With "pale" it has only a part of its strength.
 
 It runs in the environment of Docling, which has the two packages that it needs.
 """
@@ -430,9 +435,99 @@ def _end_of(lines, line, last):
     return end
 
 
-def passage(file, page, boxes, line, cell, columns, ink, quote=""):
+def passage(file, page, boxes, line, cell, columns, ink, quote="", marks=()):
     """Return the columns, the rows and the picture of a passage, or of a quote from it, and None
-    when the quote is not in what can be cut out.
+    when the quote is not in what can be cut out. With `marks` also the row of each.
+    """
+    from PIL import Image, ImageChops
+
+    asked = file, json.dumps([page, boxes, line, cell, columns, quote])
+    if not _laid or _laid[0] != asked:  # the same passage is often asked for with other marks
+        _laid[:] = [asked, laid(file, page, boxes, line, cell, columns, quote)]
+    if _laid[1] is None:
+        return None
+    letters, pieces, scale = _laid[1]
+    wide, high = cell
+    size = letters.size
+    ground, colors = Image.new("L", size), Image.new("RGB", size, ink)
+    back, rows = Image.new("RGB", size, ink), []
+    for spots, (_, own, behind, below) in zip(
+        places(file, pieces, [words for words, *_ in marks]), marks, strict=True
+    ):
+        first = -1
+        for left, top, right, bottom in spots:
+            edges = [round(some * scale) for some in (left - 0.8, top - 1, right + 0.8, bottom + 1)]
+            if first < 0:
+                first = min(max(round((top + bottom) / 2 * scale) // high, 0), size[1] // high - 1)
+            if own:
+                colors.paste(own, edges)
+            if behind:
+                back.paste(behind, edges)
+                ground.paste(255, edges)
+            if below:
+                thick = max(round(0.7 * scale), 1)
+                under = [edges[0], edges[3], edges[2], edges[3] + thick]
+                back.paste(below, under)
+                ground.paste(255, under)
+        rows.append(first)
+    # What lies behind the letters shines through where they are thin.
+    seen = Image.composite(
+        colors, back, Image.composite(letters, Image.new("L", size, 255), ground)
+    )
+    picture = seen.convert("RGBA")
+    picture.putalpha(ImageChops.lighter(letters, ground))
+    data = io.BytesIO()
+    picture.save(data, "PNG")
+    made = size[0] // wide, size[1] // high, base64.b64encode(data.getvalue()).decode()
+    return (*made, ",".join(map(str, rows))) if marks else made
+
+
+_laid = []  # what was asked last, and its letters
+
+
+def places(file, pieces, phrases):
+    """Return for each phrase the edges of its letters, in points of the picture, one for each line.
+
+    `pieces` has what was cut out: the page, its edges there, and how far it was moved.
+    """
+    if not phrases:
+        return []
+    signs = [  # with the number of the piece, since two columns can have lines at the same height
+        (n, sign, move)
+        for n, (number, piece, move) in enumerate(pieces)
+        for sign in signs_of(file, number)
+        if is_in(sign[1], piece)
+    ]
+    there = [(letter, i) for i, (_, sign, _) in enumerate(signs) for letter in letters_of(sign[0])]
+    written = "".join(letter for letter, _ in there)
+    found = []
+    for words in phrases:
+        wanted = letters_of(words)
+        at = written.find(wanted) if wanted else -1
+        spot = (at, at + len(wanted)) if at >= 0 else wanted and located(wanted, written)
+        if not spot or spot[0] >= spot[1]:
+            found.append([])
+            continue
+        first, last = there[spot[0]][1], there[spot[1] - 1][1]
+        while words[-1] in ")]" and last + 1 < len(signs) and signs[last][1][0] != words[-1]:
+            last += 1  # the bracket that closes a formula
+        lines = []  # each with its piece and the line that its letters stand on
+        for n, (_, edges, base, height), (across, down) in signs[first : last + 1]:
+            left, top, right, bottom = edges
+            moved = left + across, top + down, right + across, bottom + down
+            for one in lines:
+                if one[0] == n and abs(one[1] - base) < APART * max(height, 1):
+                    one[2] = (*map(min, one[2][:2], moved[:2]), *map(max, one[2][2:], moved[2:]))
+                    break
+            else:
+                lines.append([n, base, moved])
+        found.append([edges for *_, edges in lines])
+    return found
+
+
+def laid(file, page, boxes, line, cell, columns, quote):
+    """Return the ink of a passage in whole cells, its pieces for `places`, and how many pixels a
+    point has. None when the quote is not in what can be cut out.
     """
     from PIL import Image, ImageOps
 
@@ -472,7 +567,7 @@ def passage(file, page, boxes, line, cell, columns, ink, quote=""):
             column.setdefault(number, []).append(
                 min(p[0] for n, p in places if n == number and abs(p[0] - piece[0]) < room / 2)
             )
-    parts, below = [], 0
+    parts, below, pieces = [], 0, []
     last, before = None, 0
     for part in shown:
         number, piece = part.number, part.piece
@@ -493,6 +588,7 @@ def passage(file, page, boxes, line, cell, columns, ink, quote=""):
                 _fade(picture, [edge * scale - corner for edge, corner in moved], ink_left)
         _trim(picture, part.cut, round(SLIVER * scale))
         parts.append((picture, below))
+        pieces.append((number, piece, (-cut[0] / scale, (below - cut[1]) / scale)))
         below += parts[-1][0].height
         last, before = bottom, number
     across = min(math.ceil(room * scale / wide), columns)
@@ -500,11 +596,7 @@ def passage(file, page, boxes, line, cell, columns, ink, quote=""):
     letters = Image.new("L", (across * wide, down * high))
     for part, at in parts:
         letters.paste(part, (0, at))
-    picture = Image.new("RGBA", letters.size, ink)
-    picture.putalpha(letters)
-    data = io.BytesIO()
-    picture.save(data, "PNG")
-    return across, down, base64.b64encode(data.getvalue()).decode()
+    return letters, pieces, scale
 
 
 def _trim(picture, cut, most):
@@ -534,7 +626,7 @@ def _fade(picture, edges, most):
         picture.paste(some, (left, top))
 
 
-def figure(file, page, figure, line, cell, columns, rows, ink):
+def figure(file, page, figure, line, cell, columns, rows, ink, pale=False):
     """Return the columns, the rows and the picture of a figure."""
     from PIL import Image, ImageChops, ImageColor
 
@@ -577,6 +669,8 @@ def figure(file, page, figure, line, cell, columns, rows, ink):
     down = min(math.ceil(cut.height / high), rows)
     picture = Image.new("RGBA", (across * wide, down * high))
     picture.paste(shown, (0, 0))
+    if pale:
+        picture.putalpha(picture.getchannel("A").point(lambda ink: round(ink * PALE)))
     data = io.BytesIO()
     picture.save(data, "PNG")
     return across, down, base64.b64encode(data.getvalue()).decode()

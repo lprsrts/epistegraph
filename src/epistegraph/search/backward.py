@@ -7,6 +7,7 @@ is shown.
 
 import json
 import logging
+import math
 import re
 import threading
 import time
@@ -15,7 +16,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
-from ..models.reading import Unreadable
+from ..models.reading import NoRoom, Unreadable
 from ..sources.figures import Figure
 from ..sources.libraries import Library
 from ..sources.passage import Passage, Place
@@ -27,6 +28,7 @@ _FOR_QUESTION = 20  # passages
 _FOR_PHRASE = 7
 _FOR_REASONING = 5
 _SHOWN = 1200  # characters of a passage that the model reads
+_SHARES = (1, 0.8, 0.65, 0.5, 0.35, 0.25, 0.15)  # of the passages, for a model with little room
 ROLES = ("definition", "assumption", "statement", "proof", "explanation", "evidence", "example")
 
 _RULES = """\
@@ -69,7 +71,9 @@ assumptions. When the question asks what something is, its definition is one of 
 those that only share words with it, and those that say again what a chosen one says. When the
 sources disagree, take both sides. When none fits, choose none; that is a good answer. Every part of
 the question needs its own passages.
-- "steps": for each chosen passage:
+- "steps": the chosen passages, each once, in the order in which somebody should read them. What
+  another one builds on comes before it, and what happened earlier comes before what came of it.
+  Where neither is so, the one that says most about the question comes first. For each:
   "passage": its number.
   "for": the numbers of the parts of the question that it speaks to.
 """
@@ -122,8 +126,10 @@ when the passage shows where the asked thing is done and the named thing is what
 line of a program that calls the function, or a step of a proof that applies the lemma.
 It does not hold when it only mentions the thing, is about a different object with a similar name,
 or gives a special case where the general one is needed and does not say so.
-JSON only, one entry for each choice, in order: {{"holds": [true, false]}}"""
+{form}"""
 )
+_HOLDS = 'JSON only, one entry for each choice, in order: {"holds": [true, false]}'
+_HOLD = 'JSON only, for the one choice: {"holds": [true]} or {"holds": [false]}'
 
 _WEIGH = (
     _RULES
@@ -459,6 +465,23 @@ class Search:
         return found
 
 
+@dataclass
+class Room:
+    """How long a prompt can be for the model that reads, as far as it is known. It is learned from
+    the prompts that were too long, and is the same for all searches with this model.
+    """
+
+    refused: float = math.inf  # characters of the shortest prompt that was too long
+
+    @property
+    def most(self) -> float:
+        """What is likely to fit. Without the margin it would be asked in vain again and again."""
+        return self.refused * 0.8
+
+    def was_too_long(self, prompt: str) -> None:
+        self.refused = min(self.refused, len(prompt))
+
+
 class Searcher:
     """Builds the graph of a search with a model.
 
@@ -476,7 +499,10 @@ class Searcher:
         known: Known,
         report: Callable[[Search, str], None],
         keep: Callable[[Search], None],
+        room: Room | None = None,
     ) -> None:
+        self._room = room or Room()
+        self._at_once = _AT_ONCE  # fewer for a model that cannot answer so many together
         self._ask, self._find, self._around, self._known = ask, find, around, known
         self._report, self._keep = report, keep
         self._lock = threading.Lock()
@@ -511,11 +537,20 @@ class Searcher:
         shown = on.path()
         if pointed and pointed not in shown:
             shown.append(pointed)
-        passages = "\n".join(
-            f"[{i}] ({on.nodes[i].title})\n"
-            f"{_fenced(on.nodes[i].text, _SHOWN if i == pointed else 400)}"
-            for i in shown
-        )
+
+        def made(share: float) -> str:
+            passages = "\n".join(
+                f"[{i}] ({on.nodes[i].title})\n"
+                f"{_fenced(on.nodes[i].text, int((_SHOWN if i == pointed else 400) * share))}"
+                for i in shown
+            )
+            return _FOLLOW.format(
+                question=on.full or on.question,
+                passages=passages,
+                typed=search.question,
+                pointed=chosen,
+            )
+
         chosen = f"They ask about passage [{pointed}].{_claims(on, pointed)}\n" if pointed else ""
 
         def take(data: dict[str, Any]) -> bool:
@@ -525,15 +560,7 @@ class Searcher:
             search.nodes[0].needs = _parts(data, search)
             return pointed is not None or data["goes_on"] is True
 
-        return self._model(
-            _FOLLOW.format(
-                question=on.full or on.question,
-                passages=passages,
-                typed=search.question,
-                pointed=chosen,
-            ),
-            take,
-        )
+        return self._fitted(made, take)
 
     def run(self, search: Search) -> None:
         """Find the passages for the question, and then those that they rest on.
@@ -549,16 +576,25 @@ class Searcher:
                 (node, need)
                 for node, need in search.open()
                 if not (need.looked or search.nodes[node].known or id(need) in missed)
-            ][:_AT_ONCE]
+            ][: self._at_once]
             if not waiting:
                 break
             try:
                 self.look(search, waiting)
                 failed = 0
+            except NoRoom as error:  # one phrase alone was too much
+                search.note = " ".join(filter(None, (search.note, str(error))))
+                break
             except Unreadable as error:
                 _log.info("a round without an answer: %s", error)
-                missed |= {id(need) for _, need in waiting}
+                missed.add(id(waiting[0][1]))  # that one was asked for alone in the end
                 failed += 1
+        if failed == _FAILED:  # the others were not looked up either
+            missed |= {
+                id(need)
+                for node, need in search.open()
+                if not (need.looked or search.nodes[node].known)
+            }
         if missed:
             said = f"The model gave no answer for {_many(len(missed), 'phrase')}."
             search.note = " ".join(filter(None, (search.note, said)))
@@ -577,19 +613,31 @@ class Searcher:
         self.begin(search, "Choosing those that the question turns on")
 
         def read(data: dict[str, Any]) -> tuple[list[Any], list[Need]]:
-            chosen = []
+            chosen: list[tuple[int, Need, tuple[Passage, str, str, list[Need]]]] = []
+            there = set()  # small models can name a passage again and again
+            named = [said.get("passage") for said in data["steps"]]
+            if len(set(named)) * 2 <= len(named) and not told:
+                told.append(True)  # only once: what it says then is taken
+                raise ValueError("the same passage is there again and again, each only once")
             for said in data["steps"]:
                 numbers = said.get("for") if len(parts) > 1 else [0]
                 for some in self._chosen([said], passages):
-                    chosen += [(0, parts[i], some) for i in range(len(parts)) if i in numbers]
+                    for i in range(len(parts)):
+                        if i in numbers and (i, some[0].place) not in there:
+                            there.add((i, some[0].place))
+                            chosen.append((0, parts[i], some))
             if data["steps"] and not chosen:
                 raise ValueError("no quote stands in its passage")
             return chosen, _needs(data.get("open"), search.question)
 
+        told: list[bool] = []  # that it repeats itself
         listed = "".join(f"[{i}] {part.words}\n" for i, part in enumerate(parts))
         listed = f"Its parts:\n{listed}" if len(parts) > 1 else ""
-        chosen, more = self._model(
-            _CHOOSE.format(goal=search.goal, parts=listed, passages=_shown(passages)), read
+        chosen, more = self._fitted(
+            lambda share: _CHOOSE.format(
+                goal=search.goal, parts=listed, passages=_shown(passages, share)
+            ),
+            read,
         )
         if len(parts) == 1:
             parts[0].search, parts[0].other = search.full or search.question, search.other
@@ -614,12 +662,17 @@ class Searcher:
             near.append(_once([*(self._around(place, need.words) if place else ()), *found]))
         search.tell(", ".join(f"“{need.words}”" for _, need in waiting))
         self.begin(search, "Choosing the passages that give them")
-        listed = "\n\n".join(
-            f"=== Phrase {number}: “{need.words}”, in:\n"
-            f"{_fenced(search.nodes[node].text, 500)}\n"
-            f"Looked for: {need.search or need.words}\n{_shown(passages)}"
-            for number, ((node, need), passages) in enumerate(zip(waiting, near, strict=True), 1)
-        )
+
+        def made(share: float) -> str:
+            listed = "\n\n".join(
+                f"=== Phrase {number}: “{need.words}”, in:\n"
+                f"{_fenced(search.nodes[node].text, 500)}\n"
+                f"Looked for: {need.search or need.words}\n{_shown(passages, share)}"
+                for number, ((node, need), passages) in enumerate(
+                    zip(waiting, near, strict=True), 1
+                )
+            )
+            return _FIND.format(goal=search.goal, phrases=listed)
 
         def read(data: dict[str, Any]) -> list[list[Any]]:
             lists = list(data["found"])
@@ -629,7 +682,17 @@ class Searcher:
                 self._chosen(some, passages) for some, passages in zip(lists, near, strict=True)
             ]
 
-        found = self._model(_FIND.format(goal=search.goal, phrases=listed), read)
+        while True:
+            try:
+                found = self._fitted(made, read, whole=len(waiting) > 1)
+                break
+            except Unreadable as error:
+                if len(waiting) == 1:
+                    raise
+                half = len(waiting) // 2  # the others wait for the next round
+                if not isinstance(error, NoRoom):
+                    self._at_once = half
+                waiting, near = waiting[:half], near[:half]
         choices = [
             (node, need, some)
             for (node, need), chosen in zip(waiting, found, strict=True)
@@ -679,19 +742,40 @@ class Searcher:
             )
             return f"Looked for: “{need.words}”, in {where}\nHint: {need.search or 'none'}"
 
-        listed = "\n\n".join(
-            f"Choice {number}. {wanted(node, need, needs)}\n"
-            f"Passage ({passage.title}):\n{_fenced(passage.text)}\nQuote: {quote}"
-            for number, (node, need, (passage, quote, _, needs)) in enumerate(choices, 1)
-        )
+        failed: list[Unreadable] = []  # one for each choice that the model could not judge
 
-        def read(data: dict[str, Any]) -> list[bool]:
-            holds = [some is True for some in data["holds"]]
-            if len(holds) != len(choices):
-                raise ValueError("not one entry for each choice")
-            return holds
+        def judged(
+            some: Sequence[tuple[int, Need, tuple[Passage, str, str, list[Need]]]],
+        ) -> list[bool]:
+            def made(share: float) -> str:
+                listed = "\n\n".join(
+                    f"Choice {number}. {wanted(node, need, needs)}\n"
+                    f"Passage ({passage.title}):\n{_fenced(passage.text, int(_SHOWN * share))}\n"
+                    f"Quote: {quote}"
+                    for number, (node, need, (passage, quote, _, needs)) in enumerate(some, 1)
+                )
+                return _CHECK.format(
+                    goal=search.goal, links=listed, form=_HOLDS if len(some) > 1 else _HOLD
+                )
 
-        holds = self._model(_CHECK.format(goal=search.goal, links=listed), read)
+            def read(data: dict[str, Any]) -> list[bool]:
+                holds = [it is True for it in data["holds"]]
+                if len(holds) != len(some):
+                    raise ValueError("not one entry for each choice")
+                return holds
+
+            try:
+                return self._fitted(made, read, whole=len(some) > 1)
+            except Unreadable as error:
+                if len(some) == 1:
+                    failed.append(error)
+                    return [False]
+                half = len(some) // 2
+                return judged(some[:half]) + judged(some[half:])
+
+        holds = judged(choices)
+        if len(failed) == len(choices):
+            raise failed[0]
         for (node, need, (passage, quote, role, needs)), good in zip(choices, holds, strict=True):
             if not good:
                 continue
@@ -729,16 +813,17 @@ class Searcher:
                     passages.append(some)
         search.tell(_counted(passages))
         self.begin(search, "Putting them beside your words")
-        listed = "\n\n".join(
-            f"[{i}]{'*' if i < own else ''} ({some.title})\n{_fenced(some.text)}"
-            for i, some in enumerate(passages)
-        )
-        about = (
-            f"They write about this passage:\n{_fenced(search.nodes[node].text)}"
-            f"{_claims(search, node)}"
-            if node
-            else ""
-        )
+
+        def made(share: float) -> str:
+            about = (
+                f"They write about this passage:\n{_fenced(search.nodes[node].text)}"
+                f"{_claims(search, node)}"
+                if node
+                else ""
+            )
+            return _WEIGH.format(
+                goal=search.goal, about=about, text=text, passages=_shown(passages, share, own)
+            )
 
         def read(data: dict[str, Any]) -> tuple[list[tuple[str, Passage | None, str]], list[int]]:
             beside: list[tuple[str, Passage | None, str]] = []
@@ -757,17 +842,39 @@ class Searcher:
             said = data.get("untouched") or ()
             return beside, [n for n in said if type(n) is int and 0 <= n < own]
 
-        beside, untouched = self._model(
-            _WEIGH.format(goal=search.goal, about=about, text=text, passages=listed), read
-        )
-        made = Reasoning(node, text)
+        beside, untouched = self._fitted(made, read)
+        reasoning = Reasoning(node, text)
         for words, passage, piece in beside:
             position = search.put(passage, "", self._known) if passage else None
-            made.beside.append(Beside(words, position, piece))
-        made.untouched = [search.put(passages[n], "", self._known) for n in untouched]
-        search.reasonings.append(made)
+            reasoning.beside.append(Beside(words, position, piece))
+        reasoning.untouched = [search.put(passages[n], "", self._known) for n in untouched]
+        search.reasonings.append(reasoning)
         self._keep(search)
-        return made
+        return reasoning
+
+    def _fitted[T](
+        self,
+        made: Callable[[float], str],
+        read: Callable[[dict[str, Any]], T],
+        whole: bool = False,
+    ) -> T:
+        """Ask the model with as much as it has room for. `made` gives the prompt with a share of
+        the passages. With `whole` it is asked with all of them or not at all.
+
+        Raises NoRoom when also the shortest prompt is too long.
+        """
+        while True:
+            for share in _SHARES[: 1 if whole else None]:
+                if len(prompt := made(share)) <= self._room.most:
+                    break
+            else:
+                if whole or len(prompt) >= self._room.refused:
+                    raise NoRoom
+            try:
+                return self._model(prompt, read)
+            except NoRoom:
+                self._room.was_too_long(prompt)
+                _log.info("too long with %s characters", len(prompt))
 
     def _model[T](self, prompt: str, read: Callable[[dict[str, Any]], T]) -> T:
         """Ask the model and read its JSON. An answer that cannot be read is asked for once more,
@@ -792,9 +899,14 @@ class Searcher:
                         form=prompt[prompt.rindex("JSON only") :],
                     )
                     raise Unreadable(f"The answer has another form: {error!r}") from error
+            except NoRoom:
+                raise
             except Unreadable as error:
                 if not again:
-                    raise Unreadable("The model gave no answer that can be read.") from error
+                    raise Unreadable(
+                        "The model gave no answer that can be read. Ask again, or choose another "
+                        "model with /model."
+                    ) from error
         raise AssertionError
 
 
@@ -882,9 +994,15 @@ def _sentences(text: str) -> list[str]:
     return found[:6]
 
 
-def _shown(passages: Sequence[Passage]) -> str:
+def _shown(passages: Sequence[Passage], share: float = 1, starred: int = 0) -> str:
+    """The passages for a prompt, the first ones with a star. Of a smaller share the last ones are
+    left out, up to half of them, since the best come first. Then each one is cut shorter.
+    """
+    part = max(share, 0.5)
     return "\n\n".join(
-        f"[{i}] ({passage.title})\n{_fenced(passage.text)}" for i, passage in enumerate(passages)
+        f"[{i}]{'*' if i < starred else ''} ({passage.title})\n"
+        f"{_fenced(passage.text, int(_SHOWN * share / part))}"
+        for i, passage in enumerate(passages[: math.ceil(len(passages) * part)])
     )
 
 

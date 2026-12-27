@@ -699,22 +699,53 @@ def kept(store: Store, person: str, library: int | None = None) -> list[Kept]:
     return found
 
 
-def left(store: Store, map: "Joined", person: str, library: int | None = None) -> list[Open]:
+def left(store: Store, person: str, library: int | None = None) -> list[Open]:
     """Return what is left to do in the searches of a person, the newest search first.
 
-    A phrase that several searches have is named once. Phrases of known passages are left out.
+    A phrase that several searches have is named once. Phrases of known passages are left out. All
+    is read at once, because to load each search takes long when there are many.
     """
+    db = store.db
+    titles = {0: "the question"} | dict(db.execute("SELECT id, title FROM node"))
+    known = {id for (id,) in db.execute("SELECT node FROM known_node WHERE person = ?", (person,))}
+    written = {id for (id,) in db.execute("SELECT DISTINCT search FROM reasoning")}
+    links: dict[int, list[tuple[int, int]]] = {}
+    for need, node, page in db.execute(
+        "SELECT need, node, page FROM link JOIN node ON node.id = link.node ORDER BY need, link.n"
+    ):
+        links.setdefault(need, []).append((node, page // PAGES))
+    # By the search and the passage. In the older form a phrase has only one of the two.
+    needs: dict[tuple[int | None, int | None], list[tuple[int, str, bool]]] = {}
+    for id, search, node, words, looked in db.execute(
+        "SELECT id, search, node, words, looked FROM need ORDER BY n, id"
+    ):
+        needs.setdefault((search, node), []).append((id, words, bool(looked)))
     found: list[Open] = []
     seen: set[int] = set()
     for some in sorted(kept(store, person, library), key=lambda some: -some.id):
-        search = load(store, map, person, some.id)
-        if search.found and not search.reasonings:
+        shared = (some.id, None) in needs
+        within = libraries.of(store, some.id)
+        sources = within.sources if within else ()
+        todo, there, gaps, has_any = [0], {0}, [], False
+        while todo:
+            node = todo.pop(0)
+            place = (some.id, node)
+            if shared:
+                place = (None, node) if node else (some.id, None)
+            for id, words, looked in needs.get(place, []):
+                every = links.get(id, [])
+                here = [to for to, source in every if not sources or source in sources]
+                has_any = has_any or (not node and bool(here))
+                if not here:
+                    gaps.append((id, words, looked and not every, node))
+                todo += [to for to in dict.fromkeys(here) if to not in there]
+                there.update(here)
+        if has_any and some.id not in written:
             found.append(Open(some.id, some.question))
-        for node, need in search.open():
-            if need.id not in seen and not search.nodes[node].known:
-                seen.add(need.id)
-                title = search.nodes[node].title or "the question"
-                found.append(Open(some.id, some.question, need.id, need.words, title, need.looked))
+        for id, words, looked, node in gaps:
+            if id not in seen and node not in known:
+                seen.add(id)
+                found.append(Open(some.id, some.question, id, words, titles[node], looked))
     return found
 
 
