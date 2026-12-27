@@ -62,9 +62,11 @@ class Desk:
         pointed: int | None = None,
     ) -> Search:
         """Find the passages for a question. `on` is the search on the screen, and `pointed` its
-        chosen passage.
+        chosen passage, which can be any of its nodes.
         """
         with self._open() as (map, store):
+            if on is not None and pointed and on.nodes[pointed].id is None:
+                trail.save(store, on, self._person)  # so that the question can name it
             worker = self._worker(map, store, report)
             search = Search(question, library=self.library)
             if search.library and not search.sources:
@@ -142,9 +144,11 @@ class Desk:
         with self._open() as (map, store):
             return trail.left(store, map, self._person, self.library.id if self.library else None)
 
-    def know(self, node: Node) -> None:
-        """Turn around whether the person knows a passage that is kept."""
+    def know(self, search: Search, node: Node) -> None:
+        """Turn around whether the person knows a passage of a search."""
         with self._open() as (_, store):
+            if node.id is None:
+                trail.save(store, search, self._person)
             trail.know(store, self._person, node.id, not node.known)
         node.known = not node.known
 

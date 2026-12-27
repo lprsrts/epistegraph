@@ -64,13 +64,20 @@ def tui(person: str) -> None:
 
 
 def ask(
-    question: str, person: str, after: int | None, as_json: bool, library: str | None = None
+    question: str,
+    person: str,
+    after: int | None,
+    as_json: bool,
+    library: str | None = None,
+    node: int | None = None,
 ) -> None:
     """Search for one question and print the passages it rests on.
 
-    `after` is the number of the search that it is asked about, and `library` names the library to
-    search in.
+    `after` is the number of the search that it is asked about, `node` that of a passage in it, as
+    `show` prints it, and `library` names the library to search in.
     """
+    if node is not None and after is None:
+        raise ValueError("--on needs --after, the search with that passage")
     if not question.strip():
         raise ValueError("the question is empty")
     settings = config.read()
@@ -85,7 +92,8 @@ def ask(
             if line:
                 print(line, file=sys.stderr)
 
-        search = desk.ask(question, report, None if after is None else desk.load(after))
+        on = None if after is None else desk.load(after)
+        search = desk.ask(question, report, on, passage_of(on, node) if node is not None else None)
     print_search(search, as_json)
 
 
@@ -95,6 +103,14 @@ def show(number: int, person: str, as_json: bool) -> None:
     need_library(settings)
     with at_desk(settings, person) as desk:
         print_search(desk.load(number), as_json)
+
+
+def passage_of(search: Search, number: int) -> int:
+    """Return the position of a passage by the number that `print_search` gives it."""
+    numbered = [*search.path(), *search.beside()]
+    if not 1 <= number <= len(numbered):
+        raise ValueError(f"search {search.id} has no passage {number}")
+    return numbered[number - 1]
 
 
 def reason(number: int, node: int | None, text: str, person: str) -> None:
@@ -109,15 +125,13 @@ def reason(number: int, node: int | None, text: str, person: str) -> None:
     need_library(settings)
     with at_desk(settings, person) as desk:
         search = desk.load(number)
-        path = search.path()
-        if node is not None and not 1 <= node <= len(path):
-            raise ValueError(f"search {number} has no passage {node}")
+        about = 0 if node is None else passage_of(search, node)
 
         def report(_: Search, line: str) -> None:
             if line:
                 print(line, file=sys.stderr)
 
-        desk.weigh(search, path[node - 1] if node else 0, text, report)
+        desk.weigh(search, about, text, report)
     print_search(search, False)
 
 
@@ -166,7 +180,9 @@ def print_search(search: Search, as_json: bool) -> None:
         del whole["full"], whole["other"], whole["wanted"]
         print(json.dumps({**whole, "path": path}, ensure_ascii=False, indent=2))
         return
-    number = {node: n for n, node in enumerate(path, 1)}
+    # Those beside a reasoning have numbers too, so that a question or a reasoning can name them.
+    number = {node: n for n, node in enumerate([*path, *search.beside()], 1)}
+    told = {0, *path}
 
     def needed(above: int, words: str) -> str:
         where = f"passage {number[above]}" if above else "the question"
@@ -176,17 +192,29 @@ def print_search(search: Search, as_json: bool) -> None:
         words = quote.split()  # the whole stands right above
         return quote if len(words) < 25 else f"{' '.join(words[:10])} … {' '.join(words[-10:])}"
 
-    def reasoned(node: int) -> None:
+    def below(node: int, space: str) -> None:
+        if node not in told:  # once, because a passage can stand beside many reasonings
+            told.add(node)
+            reasoned(node, space)
+
+    def reasoned(node: int, space: str = "    ") -> None:
         for some in search.reasonings:
             if some.node == node:
-                print(textwrap.indent(f"Your reasoning: {some.text}", "    "))
+                print(textwrap.indent(f"Your reasoning: {some.text}", space))
                 for piece in some.beside:
-                    where = f"{piece.title}: “{piece.quote}”" if piece.place else "no passage found"
-                    print(textwrap.indent(f"“{piece.words}”\n    {where}", "      "))
-                for piece in some.untouched:
-                    print(f"      Not used in what you wrote: {piece.title}")
+                    where = "no passage found"
+                    if piece.node is not None:
+                        title = search.nodes[piece.node].title
+                        where = f"{number[piece.node]}. {title}: “{piece.quote}”"
+                    print(textwrap.indent(f"“{piece.words}”\n    {where}", f"{space}  "))
+                    if piece.node is not None:
+                        below(piece.node, f"{space}      ")
+                for unused in some.untouched:
+                    title = search.nodes[unused].title
+                    print(f"{space}  Not used in what you wrote: {number[unused]}. {title}")
+                    below(unused, f"{space}      ")
         for id, question in search.further.get(node, []):
-            print(f"    Asked from here: {question} (search {id})")
+            print(f"{space}Asked from here: {question} (search {id})")
 
     if search.parent is not None:
         print(f"Asked in search {search.parent} about: {one_line(search.about)}")
@@ -907,6 +935,12 @@ def main(argv: list[str] | None = None) -> None:
     asking.add_argument(
         "--after", type=int, metavar="NUMBER", help="the search that the question goes on from"
     )
+    asking.add_argument(
+        "--on",
+        type=int,
+        metavar="PASSAGE",
+        help="the passage of that search it is about, as `show` numbers it",
+    )
     asking.add_argument("--library", metavar="NAME", help="search only in this library")
     asking.add_argument("question", metavar="QUESTION")
     grouping = commands.add_parser("libraries", help="list the libraries, or make or remove one")
@@ -1083,7 +1117,7 @@ def main(argv: list[str] | None = None) -> None:
         case "ask":
             with plain_errors("The run"):
                 try:
-                    ask(args.question, args.person, args.after, args.json, args.library)
+                    ask(args.question, args.person, args.after, args.json, args.library, args.on)
                 except KeyboardInterrupt:
                     sys.exit("\nThe search was given up. What was found until then is kept.")
         case "show":

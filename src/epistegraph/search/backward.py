@@ -276,26 +276,30 @@ class Node:
 
 @dataclass(slots=True)
 class Beside:
-    """A piece of what the person wrote, and the passage that speaks to it, if there is one."""
+    """A piece of what the person wrote, and the passage that speaks to it, if there is one.
+
+    `node` is its position in the search, as in a `Link`, and `quote` the piece that speaks.
+    """
 
     words: str
-    title: str = ""
+    node: int | None = None
     quote: str = ""
-    place: Place | None = None
 
 
 @dataclass(slots=True)
 class Reasoning:
     """What the person wrote about a passage or the question, `node`, and what to read with it.
 
-    `untouched` are the passages of the search that the text does not use.
+    `untouched` are the passages of the search that the text does not use. The passages are nodes
+    of the search like all others, so the person can go on from each: ask about it, or write about
+    it, and get further passages beside that, to any depth.
     """
 
     node: int
     text: str
     at: str = ""
     beside: list[Beside] = field(default_factory=list)
-    untouched: list[Beside] = field(default_factory=list)
+    untouched: list[int] = field(default_factory=list)
 
 
 @dataclass(slots=True)
@@ -391,6 +395,42 @@ class Search:
         add(0)
         return done[:-1]
 
+    def beside(self) -> list[int]:
+        """Return the passages that stand only beside what the person wrote, in the order in which
+        they are met: from the question down, below each passage what was written about it.
+        """
+        path = self.path()
+        seen, found = {0, *path}, []
+
+        def follow(node: int) -> None:
+            for some in self.reasonings:
+                if some.node != node:
+                    continue
+                for there in [*(piece.node for piece in some.beside), *some.untouched]:
+                    if there is not None and there not in seen:
+                        seen.add(there)
+                        found.append(there)
+                        follow(there)
+
+        for node in (0, *path):
+            follow(node)
+        return found
+
+    def goes_on(self, node: int) -> bool:
+        """Say whether the person wrote or asked something about a passage."""
+        return bool(self.further.get(node)) or any(some.node == node for some in self.reasonings)
+
+    def put(self, passage: Passage, role: str, known: Callable[[Place], bool]) -> int:
+        """Return the position of a passage, which comes into the search when it is not there."""
+        for i, some in enumerate(self.nodes):
+            if some.place == passage.place:
+                some.role = some.role or role
+                return i
+        self.nodes.append(
+            Node(passage.text, passage.title, passage.place, role, known=known(passage.place))
+        )
+        return len(self.nodes) - 1
+
     def uses(self, node: int) -> list[tuple[int, Need, Link]]:
         """Return where a passage is needed: the passage that needs it, the phrase and the link."""
         there = {0, *self.path()}
@@ -468,10 +508,15 @@ class Searcher:
         Return whether it goes on from that search.
         `pointed` is the passage that the person had chosen, and then it goes on from there.
         """
+        shown = on.path()
+        if pointed and pointed not in shown:
+            shown.append(pointed)
         passages = "\n".join(
-            f"[{i}] ({on.nodes[i].title})\n{_fenced(on.nodes[i].text, 400)}" for i in on.path()
+            f"[{i}] ({on.nodes[i].title})\n"
+            f"{_fenced(on.nodes[i].text, _SHOWN if i == pointed else 400)}"
+            for i in shown
         )
-        chosen = f"They ask about passage [{pointed}].\n" if pointed else ""
+        chosen = f"They ask about passage [{pointed}].{_claims(on, pointed)}\n" if pointed else ""
 
         def take(data: dict[str, Any]) -> bool:
             search.full = str(data["full"]).strip()
@@ -639,15 +684,7 @@ class Searcher:
         for (node, need, (passage, quote, role, needs)), good in zip(choices, holds, strict=True):
             if not good:
                 continue
-            position = next(
-                (i for i, some in enumerate(search.nodes) if some.place == passage.place), None
-            )
-            if position is None:
-                known = self._known(passage.place)
-                search.nodes.append(
-                    Node(passage.text, passage.title, passage.place, role, known=known)
-                )
-                position = len(search.nodes) - 1
+            position = search.put(passage, role, self._known)
             there = search.nodes[position]
             if position in _above(search, node):
                 continue  # it would rest on itself
@@ -670,6 +707,9 @@ class Searcher:
             if not some.gone
         ]
         own = len(passages)
+        if node and node not in path and not search.nodes[node].gone:
+            some = search.nodes[node]
+            passages.append(Passage(some.place, some.title, some.text))
         places = {some.place for some in passages}
         for sentence in _sentences(text):
             for some in self._find(search, [sentence], (), _FOR_REASONING):
@@ -683,32 +723,37 @@ class Searcher:
             for i, some in enumerate(passages)
         )
         about = (
-            f"They write about this passage:\n{_fenced(search.nodes[node].text)}" if node else ""
+            f"They write about this passage:\n{_fenced(search.nodes[node].text)}"
+            f"{_claims(search, node)}"
+            if node
+            else ""
         )
 
-        def read(data: dict[str, Any]) -> Reasoning:
-            made = Reasoning(node, text)
+        def read(data: dict[str, Any]) -> tuple[list[tuple[str, Passage | None, str]], list[int]]:
+            beside: list[tuple[str, Passage | None, str]] = []
             for some in data["beside"]:
                 words = piece_of(str(some.get("words") or ""), text)
                 if not words:
                     continue
-                made.beside.append(Beside(words))
+                beside.append((words, None, ""))
                 number, quote = some.get("passage"), str(some.get("quote") or "")
                 if type(number) is int and 0 <= number < len(passages):
                     passage = passages[number]
                     if piece := piece_of(quote, passage.text):
-                        made.beside[-1] = Beside(words, passage.title, piece, passage.place)
-            for number in data.get("untouched") or ():
-                if type(number) is int and 0 <= number < own:
-                    some = passages[number]
-                    made.untouched.append(Beside("", some.title, some.text, some.place))
-            if not made.beside:
+                        beside[-1] = words, passage, piece
+            if not beside:
                 raise ValueError("none of the words stand in the text")
-            return made
+            said = data.get("untouched") or ()
+            return beside, [n for n in said if type(n) is int and 0 <= n < own]
 
-        made = self._model(
+        beside, untouched = self._model(
             _WEIGH.format(goal=search.goal, about=about, text=text, passages=listed), read
         )
+        made = Reasoning(node, text)
+        for words, passage, piece in beside:
+            position = search.put(passage, "", self._known) if passage else None
+            made.beside.append(Beside(words, position, piece))
+        made.untouched = [search.put(passages[n], "", self._known) for n in untouched]
         search.reasonings.append(made)
         self._keep(search)
         return made
@@ -786,6 +831,17 @@ def _above(search: Search, node: int) -> set[int]:
             if any(link.node in above - {0} for need in some.needs for link in need.links)
         }
     return above
+
+
+def _claims(search: Search, node: int) -> str:
+    """Say which words of the person a passage stands beside, so that "this" can be understood."""
+    words = [
+        f"“{piece.words}”"
+        for some in search.reasonings
+        for piece in some.beside
+        if piece.node == node
+    ]
+    return f"\nIt stands beside what they wrote: {'; '.join(words[-3:])}" if words else ""
 
 
 def _many(number: int, what: str) -> str:

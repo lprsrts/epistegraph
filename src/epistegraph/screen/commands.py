@@ -29,7 +29,11 @@ _ABOUT = {
     "add_to": "where new files are read and kept: here, or there on that computer",
     "reader": "the Python with Docling, which reads PDF files",
 }
-_LOOKS = {"night": "dark, in the colours of the owl", "paper": "light, the same by day"}
+_LOOKS = {
+    "night": "dark, in the colours of the owl",
+    "paper": "light, the same by day",
+    looks.TERMINAL: "the background and the colours of your terminal",
+}
 _LIKELY = ("anthropic", "openai", "google")  # shown also when nothing is kept for them
 _OTHERS = ("mistral", "groq", "deepseek", "xai", "cerebras", "cohere", "moonshotai", "zai")
 
@@ -39,6 +43,15 @@ class Command:
     name: str
     about: str
     run: Callable[[], None]
+
+
+def _looks() -> list[Choice]:
+    """The themes to choose from."""
+    choices = []
+    for name in looks.NAMES:
+        kind = "dark" if name in looks.THEMES and looks.THEMES[name].dark else "light"
+        choices.append(Choice(name, name, _LOOKS.get(name, kind)))
+    return choices
 
 
 class Commands:
@@ -787,33 +800,58 @@ class Commands:
 
     def theme(self, back: Callable[[], None] | None = None) -> None:
         """Choose the look. The one that the person comes past is shown at once."""
-        now = self._app.settings.theme
+        settings = self._app.settings
+        now, autos = settings.theme, {"theme_dark": "dark", "theme_light": "light"}
 
         def take(name: str) -> None:
-            config.keep("theme", name)
-            self._app.settings = config.read()
-            self._app.dress(self._app.settings.theme)
-            said = "The screen follows the terminal now." if name == looks.AUTO else ""
-            variable = config.variable_of("theme")
-            if config.origins()["theme"] == variable:
-                said = f"Kept, but the environment variable {variable} wins as long as it is set."
-            self._app.say(said or f"The theme is {name} now.")
+            if name in autos:
+                self._auto_theme(name, autos[name], back)
+            else:
+                self._keep_theme("theme", name)
 
-        choices = [
-            Choice(looks.AUTO, "auto", "night or paper, as your terminal is dark or light"),
-            *(
-                Choice(
-                    some.name, some.name, _LOOKS.get(some.name, "dark" if some.dark else "light")
-                )
-                for some in looks.THEMES.values()
-            ),
-        ]
+        def see(name: str | None) -> None:
+            self._app.dress(getattr(settings, name) if name in autos else name or now)
+
+        dark, light = settings.theme_dark, settings.theme_light
+        about = f"{dark} or {light}, as your terminal is dark or light"
+        if dark == light:
+            about = _LOOKS.get(dark, f"{dark}, in a dark and in a light terminal")
+        choices = [Choice(looks.AUTO, "auto", about), *_looks()]
         choices.sort(key=lambda some: some.value != now)  # the one that is on comes first
+        choices[1:1] = [
+            Choice(name, f"auto when {kind}", f"{getattr(settings, name)}, choose another")
+            for name, kind in autos.items()
+        ]
+        self._app.pick(Picker("Theme", take, choices, seen=see, back=back))
+
+    def _auto_theme(self, setting: str, kind: str, back: Callable[[], None] | None) -> None:
+        """Choose what "auto" shows in a dark or in a light terminal."""
+        now = getattr(self._app.settings, setting)
         self._app.pick(
             Picker(
-                "Theme", take, choices, seen=lambda name: self._app.dress(name or now), back=back
+                f"Theme for a {kind} terminal",
+                lambda name: self._keep_theme(setting, name),
+                sorted(_looks(), key=lambda some: some.value != now),
+                seen=lambda name: self._app.dress(name or self._app.settings.theme),
+                back=lambda: self.theme(back),
             )
         )
+
+    def _keep_theme(self, setting: str, name: str) -> None:
+        config.keep(setting, name)
+        settings = self._app.settings = config.read()
+        self._app.dress(settings.theme)
+        variable = config.variable_of(setting)
+        if config.origins()[setting] == variable:
+            said = f"Kept, but the environment variable {variable} wins as long as it is set."
+        elif setting == "theme":
+            follows = "The screen follows the terminal now."
+            said = follows if name == looks.AUTO else f"The theme is {name} now."
+        else:
+            said = f"In a {setting.removeprefix('theme_')} terminal, auto is {name} now."
+            if settings.theme != looks.AUTO:
+                said += f" The theme is still {settings.theme}, not auto."
+        self._app.say(said)
 
     def _setting(self, name: str) -> None:
         if name == "read_model":

@@ -32,6 +32,8 @@ NAMES = (
     "vision_file",
     "vision_model",
     "theme",
+    "theme_dark",
+    "theme_light",
 )
 HERE, DIRECT = "here", "direct"  # places of a model that are not the name of a host
 THERE = "there"  # the computer of `library_on`, as the place for new sources
@@ -48,6 +50,8 @@ _DEFAULTS = {
     "rerank_model": "qwen3-reranker-0.6b",
     "vision_model": "qwen3-vl-4b",
     "theme": "auto",
+    "theme_dark": "terminal",
+    "theme_light": "terminal",
     "add_to": HERE,
 }
 
@@ -68,7 +72,8 @@ class Settings:
     `library_on`: the host, reached with ssh, that holds a further library, or None. `add_to`: where
     new sources are read and kept, HERE or THERE, which is that host.
     `rerank_model`, `vision_model`: the names that these servers get. `theme`: the look of the
-    screen, by its name in `screen/looks.py`, or "auto".
+    screen, by its name in `screen/looks.py`, or "auto" for `theme_dark` in a dark terminal and
+    `theme_light` in a light one.
     """
 
     home: Path
@@ -92,6 +97,8 @@ class Settings:
     vision_file: str | None = None
     vision_model: str = _DEFAULTS["vision_model"]
     theme: str = _DEFAULTS["theme"]
+    theme_dark: str = _DEFAULTS["theme_dark"]
+    theme_light: str = _DEFAULTS["theme_light"]
 
     @property
     def sources(self) -> Path:
@@ -194,6 +201,8 @@ def read(environ: Mapping[str, str] = os.environ) -> Settings:
         vision_file=values.get("vision_file"),
         vision_model=values.get("vision_model", _DEFAULTS["vision_model"]),
         theme=values.get("theme", _DEFAULTS["theme"]),
+        theme_dark=values.get("theme_dark", _DEFAULTS["theme_dark"]),
+        theme_light=values.get("theme_light", _DEFAULTS["theme_light"]),
         add_to=values.get("add_to", HERE),
         **{
             name: _host(values[name], label(name))
@@ -343,12 +352,12 @@ def _checked(name: str, value: str) -> str:
                     f"{name} is {HERE!r} for this computer or {THERE!r} for that of library_on, "
                     f"not {value!r}"
                 )
-        case "theme":
+        case "theme" | "theme_dark" | "theme_light":
             from .screen import looks  # which loads Textual
 
-            if value not in (looks.AUTO, *looks.THEMES):
-                names = ", ".join((looks.AUTO, *looks.THEMES))
-                raise ValueError(f"there is no theme {value!r}, only {names}")
+            names = (looks.AUTO, *looks.NAMES) if name == "theme" else looks.NAMES
+            if value not in names:
+                raise ValueError(f"{name} cannot be {value!r}, only {', '.join(names)}")
     return value
 
 

@@ -13,7 +13,7 @@ import sys
 import threading
 import time
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import partial
 from pathlib import Path
 from typing import Any, ClassVar
@@ -37,7 +37,7 @@ from textual.widgets.selection_list import Selection
 
 from .. import config, system
 from ..models import jobs, manage, setup
-from ..search.backward import Beside, Node, Search
+from ..search.backward import Node, Search
 from ..search.compute import Computation, Unreadable
 from ..search.desk import at_desk
 from ..sources import sending
@@ -48,8 +48,11 @@ from .commands import Commands
 from .originals import Original, Originals, can_show
 from .picker import Choice, Line, Picker, closest, laid_out
 
-_NARROW = 90  # columns of a window in which the graph moves less to the right
-_WIDE = 104  # columns of text, which stand in the middle of a wider window
+# The layout follows the window. All of its width is used.
+_NARROW = 90  # columns of a window in which each depth moves less to the right
+_BESIDE = 110  # columns of text from which a passage stands beside the words that it speaks to
+_SHORT = 30  # rows of a window in which no row is left empty
+_PRINTED = 120  # columns of a printed passage at most, which is wider than a page is printed
 _ASK = "Ask in plain words, or type / for the commands"
 _PROGRAM = """
 import sys
@@ -73,17 +76,23 @@ class Stopped(Exception):
     """The person asked something else or left, so the work must not go on."""
 
 
+type Way = tuple[int | tuple[int, int], ...]
+"""Leads from the question (0) down to a passage, by turns over a step and to a passage, by its
+position in the search. A step is a phrase that the passage above needs, by its number there, or a
+reasoning, by its number in the search, with the number of the passage beside it."""
+
+
 @dataclass(frozen=True, slots=True)
 class Row:
     """A line of the list.
 
-    `path` leads from the question (0) down, by turns to a phrase that a passage needs, by its
-    number there, and to a passage, by its position in the search. `search` is the number of
-    a search that the line opens instead, `place` one in a source, with its `title`, and `line` one
-    to compute.
+    `path` leads to a passage, or ends with the phrase of the line. Whatever stands beside a
+    reasoning is such a passage too, so that all keys work on it at any depth. `search` is the
+    number of a search that the line opens instead, `place` one in a source, with its `title`, and
+    `line` one to compute.
     """
 
-    path: tuple[int, ...] = ()
+    path: Way = ()
     search: int | None = None
     place: Place | None = None
     title: str = ""
@@ -245,9 +254,13 @@ class Tui(App[None]):
     #picker .option-list--option-highlighted {
         color: $foreground; background: $chosen; text-style: none;
     }
-    #picker SelectionList > .selection-list--button { color: $surface; background: $surface; }
+    #picker SelectionList > .selection-list--button { color: $ground; background: $ground; }
     #picker SelectionList > .selection-list--button-highlighted {
-        color: $surface; background: $surface;
+        color: $ground; background: $ground;
+    }
+    #picker SelectionList:ansi > .selection-list--button-selected { background: $line; }
+    #picker SelectionList:ansi > .selection-list--button-selected-highlighted {
+        background: $line;
     }
     #title { text-style: bold; }
     #whole { height: auto; min-height: 2; max-height: 6; color: $soft; margin-top: 1; }
@@ -260,8 +273,14 @@ class Tui(App[None]):
         link-color-hover: $foreground; link-style-hover: none;
     }
     #bar { height: auto; padding: 0 2; margin-bottom: 1; color: $soft; }
+    .short Graph { padding-top: 0; }
+    .short #steps, .short #whole, .short #state { margin-top: 0; }
+    .short #bar { margin-bottom: 0; }
     Composer { border: round $line; background: transparent; }
-    Composer > .input--placeholder { color: $soft; }
+    Composer > .input--placeholder { color: $soft; text-style: none; }
+    Composer:ansi > .input--cursor {
+        color: ansi_default; background: ansi_default; text-style: reverse;
+    }
     Composer:focus { border: round $primary; background-tint: transparent; }
     """
     BINDINGS: ClassVar[list[BindingType]] = [
@@ -278,6 +297,9 @@ class Tui(App[None]):
         self._look = looks.Look.of(looks.NIGHT)  # needed for the first CSS
         self._terminal = looks.ask_terminal()
         self._dark = self._terminal.is_dark
+        self._light = not self._dark  # what it has said last
+        self._listener = looks.Listener()
+        self._turning: Timer | None = None  # runs until the terminal has its new colours
         super().__init__()
         for some in looks.THEMES.values():
             self.register_theme(some)
@@ -286,17 +308,20 @@ class Tui(App[None]):
         self._one_at_a_time = threading.Lock()  # for the pictures
         self.search: Search | None = None  # the one on the screen
         self.job: Job | None = None  # the last work on the sources
-        self._opened: set[tuple[int, ...]] = set()
+        self._opened: set[Way] = set()
+        self._told: set[int] = set()  # the passages whose branches the path shows already
+        self._deep: set[tuple[Place, int]] = set()  # passages to show as printed, with the room
         self._rows: list[Row] = []
-        self._width, self._height = _WIDE, 40  # of the window
+        self._width, self._height = 104, 40  # of the window
         self._resized: Timer | None = None  # runs while the size of the window changes
         self._listed: list[tuple[Row | None, RenderableType, int]] = []  # the earlier searches
         self._work = 0  # the number of the last work; one with another number is not wanted
         self._working = False
         self._pointed: int | None = None  # the passage that the question in the composer is about
-        self._offered: tuple[int, ...] | None = None  # the line where Right would search
+        self._offered: Way | None = None  # the line where Right would search
         self._as_path = True  # or as a graph
         self._aim: int | None = None  # the phrase to go to when the search is open
+        self._from: int | None = None  # the search that the person comes back from
         self._writing: int | None = None  # the passage that the person writes about
         self._summing = False  # what is typed is to be computed
         self._sum: Computation | None = None  # the one that waits for the person to agree
@@ -318,12 +343,22 @@ class Tui(App[None]):
 
     def dress(self, name: str) -> None:
         """Take on a look. A name that is not known counts as `looks.AUTO`."""
-        if name not in looks.THEMES:
-            name = (looks.NIGHT if self._dark else looks.PAPER).name
-        if name == self.theme:
+        if name not in looks.NAMES:
+            name = self.settings.theme_dark if self._dark else self.settings.theme_light
+        if name not in looks.NAMES:  # set by hand, and wrong
+            name = looks.TERMINAL
+        if name == looks.TERMINAL:
+            theme = looks.native(self._terminal)
+        else:
+            theme = looks.THEMES[name]
+        if theme == self.current_theme:
             return
-        self._look = looks.Look.of(looks.THEMES[name])
-        self.theme = name
+        if name == looks.TERMINAL:
+            self._look = looks.Look.native(self._terminal)
+            self.register_theme(theme)
+        else:
+            self._look = looks.Look.of(theme)
+        self.theme = theme.name
         if self.is_running:
             self.show_bar()
             self._tell_line()
@@ -338,8 +373,29 @@ class Tui(App[None]):
             self._resized = self.set_timer(0.4, self._show_originals)  # once, when the look stays
 
     def action_daylight(self, light: bool) -> None:
-        """The terminal turned light or dark."""
-        self._dark = not light
+        """The terminal says that it is light or dark, at the start and when it turns."""
+        self._light = light
+        if self._turning:
+            self._turning.stop()
+        self._turning = self.set_timer(0.3, self._turn)  # when it has its new colours
+
+    def _turn(self) -> None:
+        """Ask the terminal for its colours, when it is not as the screen is."""
+        if self._light != self._dark:
+            return
+        if self._listener.waits:  # for what it was before
+            self._turning = self.set_timer(0.1, self._turn)
+        else:
+            self._listener.ask(self._send, partial(self.call_later, self._turned))
+
+    def _turned(self, new: looks.Terminal) -> None:
+        """Take on the colours of the terminal. Its background counts more than what it says: one
+        with the same colours by day and by night can say how the computer is.
+        """
+        self._dark = new.is_dark if new.ground else not self._light
+        self._terminal = replace(
+            new, is_dark=self._dark, name=self._terminal.name, cell=self._terminal.cell
+        )
         if self._picker is None or self._picker.seen is None:
             self.dress(self.settings.theme)
 
@@ -502,7 +558,7 @@ class Tui(App[None]):
                 own = Choice(_Typed(typed.strip()), f"Use “{typed.strip()}”")
                 self._shown.insert(0 if picker.start else len(self._shown), own)
         # The border, the padding and the scrollbar take 6, and a box to tick 4 more.
-        room = max(self._width - 2 * (self._side() - 1) - (10 if ticking else 6), 20)
+        room = max(self._width - (10 if ticking else 6), 20)
         most = max(min(int(self._height * 0.4), self._height - 19), 3)  # what is around it takes 19
         self._lines = laid_out(self._shown, room, len(self._shown) if ticking else most)
         # Textual counts every row of a list for what is around it, not only those that are seen.
@@ -945,10 +1001,9 @@ class Tui(App[None]):
         node = self.search.nodes[row.node]
         if row.node == 0 or row.phrase is not None:
             self.say("Mark a passage that you know, not the question or a phrase.")
-        elif node.id is not None:
-            if self._guarded(lambda: self.desk.know(node)):
-                self._draw()
-                self.say("Noted as known." if node.known else "Not noted as known any more.")
+        elif self._guarded(lambda: self.desk.know(self.search, node)):
+            self._draw()
+            self.say("Noted as known." if node.known else "Not noted as known any more.")
 
     def action_reason(self) -> None:
         """Let the person write their own reasoning about the chosen passage or the question."""
@@ -1083,7 +1138,7 @@ class Tui(App[None]):
     def _tell_line(self) -> None:
         """Say what the keys do on the chosen line, or in the composer. A click does it too."""
         row = self._row() if isinstance(self.focused, Graph) else None
-        room, lines, used = min(self._width - 6, _WIDE), [[]], 0
+        room, lines, used = self._width - 6, [[]], 0
         for key, does, action in self._keys_for(row):
             wide = len(f"{key} {does}   ")
             if used + wide > room + 3 and lines[-1]:  # so that no key stands apart from its words
@@ -1128,7 +1183,8 @@ class Tui(App[None]):
         keys = [("Enter", "open the page", ""), ("Type", "ask about it", "")]
         if not self._as_path:
             opened = row.path in self._opened
-            keys.append(("←", "close", "close") if opened else ("→", "what it needs", "open"))
+            does = "what it needs" if self.search.nodes[row.node].needs else "read it whole"
+            keys.append(("←", "close", "close") if opened else ("→", does, "open"))
         keys.append(("^K", "I do not know this" if known else "I know this", "know"))
         return [*keys, reason, turn, *away]
 
@@ -1236,7 +1292,7 @@ class Tui(App[None]):
         """Open a kept search, at the phrase with the number `need` when one is given."""
         before = self.search
         self._leave()
-        self._aim = need
+        self._aim, self._from = need, before.id if before else None
         if need is not None:
             self._as_path = True  # there every phrase has its line
         self.say("Opening the search …")
@@ -1283,8 +1339,19 @@ class Tui(App[None]):
         self.say(said)
 
     def _go_to_aim(self) -> None:
-        """Choose the line of the phrase that the search was opened for."""
+        """Choose the line of the phrase that the search was opened for, or the one of the search
+        that the person comes back from.
+        """
         aim, self._aim = self._aim, None
+        before, self._from = self._from, None
+        for node, asked in self.search.further.items() if aim is None else ():
+            if before in (number for number, _ in asked):
+                way = self._way_to(node)
+                self._opened |= {way[:end] for end in range(3, len(way) + 1, 2)}
+                self._draw()
+                if Row(search=before) in self._rows:
+                    self.query_one(Graph).highlighted = self._rows.index(Row(search=before))
+                return
         for i, row in enumerate(self._rows):
             if aim is not None and row.path and row.phrase is not None:
                 if self.search.nodes[row.node].needs[row.phrase].id == aim:
@@ -1366,14 +1433,11 @@ class Tui(App[None]):
         """Get the pictures of the passages on the screen, and show them when they are there."""
         if self._originals is None:
             return
-        room = max(min(self._width, _WIDE) - 22, 20)
+        room = self._room(0)
         search, places = self.search, []
         if search:
             places = [(node.place, room) for node in search.nodes if node.place and not node.gone]
-            for some in search.reasonings:
-                places += [(piece.place, room) for piece in some.beside if piece.place]
-            if not self._as_path:
-                places += self._deep_places()
+            places += self._deep
         formulas = []
         for some in self._computations():
             formulas += [some.shown.asked_latex, some.shown.latex]
@@ -1399,24 +1463,19 @@ class Tui(App[None]):
             self._driver.write(signs)
             self._driver.flush()
 
-    def _side(self) -> int:
-        """The columns left and right of the text, which stands in the middle of a wide window."""
-        return max((self._width - _WIDE - 2) // 2, 1)
-
     def on_resize(self, event: events.Resize) -> None:
         self._width, self._height = event.size  # `self.size` still has the one before
-        side = self._side()
-        self.query_one(Graph).styles.padding = (1, side, 0, side)
-        self.query_one("#foot").styles.padding = (0, side - 1)
+        self.screen.set_class(self._height < _SHORT, "short")
         self._tell_line()
         if (choices := self._list()) is not None:
             self.refresh_picker(at=choices.highlighted or 0)
         if self._resized:
             self._resized.stop()
-        self._resized = self.set_timer(0.2, self._show_originals)  # once, when the size stays
+        self._resized = self.set_timer(0.2, self._draw)  # once, when the size stays
 
     def _show(self) -> None:
         search = self.search
+        self._deep = set()
         if search is None:
             self._fill(self._listed + self._sum_lines())
             return
@@ -1447,7 +1506,8 @@ class Tui(App[None]):
         if search.under is not None:
             entry.append(f"\nabout “{_short(search.about, 90)}”", style=look.link)
         lines.append((Row((0,)), self._marked("?", entry, look.node), 0))
-        lines += self._below_lines(0, 1)
+        self._told = {0, *search.path()}
+        lines += self._below_lines((0,), 1)
         if many := len(search.path()):
             said = "In your sources"
             if many > 1:
@@ -1474,123 +1534,118 @@ class Tui(App[None]):
                 if said:
                     entry.append(f"{'\n' if entry else ''}→ {said}", style=self._look.link)
             text = _passage(some.text, [link.quote for _, _, link in uses])
-            original = self._original(some.place)
-            pieces = [self._about(some), Text(), original or text]
-            if entry:
-                pieces += [entry] if original else [Text(), entry]  # a picture ends with room
+            original = self._original(some, self._room(0))
+            pieces = [self._about(some), *self._gap(), original or text]
+            if entry:  # a picture ends with room
+                pieces += [entry] if original else [*self._gap(), entry]
             shown = Group(*pieces)
             row = Row(self._way_to(node))
             lines.append((row, self._marked(f"{number[node]:>2}", shown, self._look.node), 0))
-            lines += self._open_lines(row.path, 1) + self._below_lines(node, 1)
+            lines += self._open_lines(row.path, 1) + self._below_lines(row.path, 1)
         return lines + self._open_lines((0,), 0) + self._figure_lines()
 
-    def _way_to(self, node: int) -> tuple[int, ...]:
-        """The shortest way from the question down to a passage."""
-        todo: list[tuple[int, ...]] = [(0,)]
-        seen = {0}
-        while todo:
-            way = todo.pop(0)
-            if way[-1] == node:
-                return way
-            for n, need in enumerate(self.search.nodes[way[-1]].needs):
-                for link in need.links:
-                    if link.node not in seen:
-                        seen.add(link.node)
-                        todo.append((*way, n, link.node))
+    def _gap(self) -> list[RenderableType]:
+        """An empty row, when the window has enough of them."""
+        return [Text()] if self._height >= _SHORT else []
+
+    def _way_to(self, node: int) -> Way:
+        """The shortest way from the question down to a passage, over a reasoning only when no
+        phrase leads there.
+        """
+        for over in (False, True):
+            todo: list[Way] = [(0,)]
+            seen = {0}
+            while todo:
+                way = todo.pop(0)
+                if way[-1] == node:
+                    return way
+                steps = [
+                    (n, link.node)
+                    for n, need in enumerate(self.search.nodes[way[-1]].needs)
+                    for link in need.links
+                ]
+                if over:
+                    steps += [(step, there) for step, there, _ in self._beside(way[-1])]
+                for step, there in steps:
+                    if there not in seen:
+                        seen.add(there)
+                        todo.append((*way, step, there))
         return (0,)
+
+    def _beside(self, node: int) -> list[tuple[tuple[int, int], int, str]]:
+        """The passages beside what was written about one: the step, the passage and the quote."""
+        found = []
+        for r, some in enumerate(self.search.reasonings):
+            if some.node == node:
+                quotes = [(piece.node, piece.quote) for piece in some.beside]
+                quotes += [
+                    (there, _short(self.search.nodes[there].text)) for there in some.untouched
+                ]
+                found += [((r, i), *it) for i, it in enumerate(quotes) if it[0] is not None]
+        return found
 
     def _graph_lines(self) -> list[tuple[Row | None, RenderableType, int]]:
         """The question, below it the passages for it, and below each the phrases it needs."""
-        look = self._look
-        search = self.search
         lines = self._head_lines()
+        return lines + self._need_lines((0,), 1) + self._figure_lines()
 
-        def add(path: tuple[int, ...], quote: str, depth: int) -> None:
-            node = search.nodes[path[-1]]
-            opened = path in self._opened
-            text = _passage(node.text, [quote]) if opened else Text(f"“{quote}”")
-            shown = opened or not _is_plain(quote)
-            original = self._original(node.place, depth) if shown else None
-            entry = Group(self._about(node), original or text)
-            mark = "▾" if opened else "▸"
-            lines.append((Row(path), self._marked(mark, entry, look.node), depth))
-            if opened:
-                needs(path, depth + 1)
-                lines.extend(self._below_lines(path[-1], depth + 1))
+    def _need_lines(self, path: Way, depth: int) -> list[tuple[Row | None, RenderableType, int]]:
+        """The phrases that a passage needs, each with the passages that give it."""
+        look = self._look
+        lines: list[tuple[Row | None, RenderableType, int]] = []
+        for n, need in enumerate(self.search.nodes[path[-1]].needs):
+            if not need.links:
+                continue
+            below = depth
+            if need.words:
+                words = Text(f"“{need.words}”", style=look.link)
+                lines.append((Row((*path, n)), self._marked("↳", words, look.link), depth))
+                below += 1
+            for link in need.links:
+                if link.node not in path[::2]:
+                    lines += self._branch_lines((*path, n, link.node), link.quote, below)
+        return lines + self._open_lines(path, depth)
 
-        def needs(path: tuple[int, ...], depth: int) -> None:
-            for n, need in enumerate(search.nodes[path[-1]].needs):
-                if not need.links:
-                    continue
-                below = depth
-                if need.words:
-                    words = Text(f"“{need.words}”", style=look.link)
-                    lines.append((Row((*path, n)), self._marked("↳", words, look.link), depth))
-                    below += 1
-                for link in need.links:
-                    if link.node not in path[::2]:
-                        add((*path, n, link.node), link.quote, below)
-            lines.extend(self._open_lines(path, depth))
-
-        needs((0,), 1)
-        return lines + self._figure_lines()
-
-    def _original(self, place: Place | None, depth: int = 0) -> Original | None:
-        if not self._originals or not place:
+    def _original(self, node: Node, room: int) -> Original | None:
+        """The passage as it is printed. One that has no picture yet for its room gets it soon."""
+        if not self._originals or not node.place or node.gone:
             return None
-        return self._originals.get((place, self._room(depth)))
+        self._deep.add((node.place, room))
+        return self._originals.get((node.place, room))
 
     def _room(self, depth: int) -> int:
         """The columns for a picture, so that it is whole at this depth.
 
         Up to some depth it is the same number, so that one picture is enough.
         """
-        wide = min(self._width, _WIDE)
-        return max(min(wide - 22, wide - 8 - self._step() * depth), 20)
+        return max(min(self._width - 22, self._text(depth), _PRINTED), 20)
+
+    def _text(self, depth: int) -> int:
+        """The columns for what stands after the mark at this depth."""
+        return self._width - 8 - self._indent(depth)
+
+    def _indent(self, depth: int) -> int:
+        """How far a depth stands to the right. Very deep ones stand below each other, so that
+        there is always room to read.
+        """
+        return min(self._step() * depth, self._width // 2, max(self._width - 48, 0))
 
     def _step(self) -> int:
         """How far each depth stands to the right of the one before."""
-        return 2 if not self._as_path and self._width < _NARROW else 4
+        return 2 if self._width < _NARROW else 4
 
-    def _deep_places(self) -> list[tuple[Place, int]]:
-        """The passages of the graph with the room that each has at its depth."""
-        nodes, beside = self.search.nodes, {}
-        for some in self.search.reasonings:
-            pieces = [piece.place for piece in [*some.beside, *some.untouched] if piece.place]
-            beside.setdefault(some.node, []).extend(pieces)
-        found: dict[tuple[int, int], None] = {}
-
-        def follow(path: tuple[int, ...], depth: int) -> None:
-            for need in nodes[path[-1]].needs:
-                below = depth + bool(need.words)
-                for link in need.links:
-                    if link.node not in path and (link.node, below) not in found:
-                        found[link.node, below] = None
-                        follow((*path, link.node), below + 1)
-
-        follow((0,), 1)
-        places = [
-            (nodes[node].place, depth)
-            for node, depth in found
-            if nodes[node].place and not nodes[node].gone
-        ]
-        for node, depth in [(0, 0), *found]:
-            places += [(place, depth + 3) for place in beside.get(node, ())]
-        return [(place, self._room(depth)) for place, depth in places]
-
-    def _about(self, node: Node) -> Text:
+    def _about(self, node: Node, more: str = "") -> Text:
+        """The title of a passage, and what there is to say about it. `more` is said last."""
         found = re.fullmatch(r"(.*), ((?:p\.|slide|sheet|part) \d+)", node.title, re.DOTALL)
         title, spot = found.groups() if found else (node.title, "")
         entry = Text(title, style="bold")
-        said = [spot, node.role, "you know this" if node.known else ""]
+        said = [spot, node.role, "you know this" if node.known else "", more]
         entry.append(f"   {' · '.join(filter(None, said))}", style=self._look.soft)
         if node.gone:
             entry.append(" · not in the source any more", style=self._look.gap)
         return entry
 
-    def _open_lines(
-        self, path: tuple[int, ...], depth: int
-    ) -> list[tuple[Row | None, RenderableType, int]]:
+    def _open_lines(self, path: Way, depth: int) -> list[tuple[Row | None, RenderableType, int]]:
         """The phrases of a passage without a passage that gives them."""
         look = self._look
         lines: list[tuple[Row | None, RenderableType, int]] = []
@@ -1603,39 +1658,105 @@ class Tui(App[None]):
                 lines.append((Row((*path, n)), self._marked("○", entry, look.gap), depth))
         return lines
 
-    def _below_lines(self, node: int, depth: int) -> list[tuple[Row | None, RenderableType, int]]:
+    def _below_lines(self, path: Way, depth: int) -> list[tuple[Row | None, RenderableType, int]]:
         """What the person wrote about a passage, and the searches that they asked from it."""
-        look = self._look
+        look, node = self._look, path[-1]
         lines: list[tuple[Row | None, RenderableType, int]] = []
+        beside = {step: (there, quote) for step, there, quote in self._beside(node)}
 
-        def beside(some: Beside, quote: str) -> None:
-            original = None if _is_plain(quote) else self._original(some.place, depth + 2)
-            entry = Group(Text(some.title, style="bold"), original or Text(f"“{quote}”"))
-            lines.append(
-                (Row(place=some.place, title=some.title), self._marked("│", entry), depth + 2)
-            )
+        def branch(step: tuple[int, int], claim: Text | None = None) -> None:
+            there, quote = beside[step]
+            below = depth + 1 if claim else depth + 2
+            lines.extend(self._branch_lines((*path, step, there), quote, below, claim))
 
-        for some in self.search.reasonings:
+        for r, some in enumerate(self.search.reasonings):
             if some.node != node:
                 continue
             entry = Text("Your reasoning\n", style=look.own)
             entry.append(some.text, style=look.text)
             lines.append((None, self._marked("✎", entry, look.own), depth))
-            for piece in some.beside:
+            wide = self._text(depth + 1) >= _BESIDE
+            if wide and any(piece.node is not None for piece in some.beside):
+                gap = "\n" * len(self._gap())
+                names = (
+                    Text(f"{gap}{name}", look.soft)
+                    for name in ("Your words", "What your sources say")
+                )
+                lines.append((None, self._pair("", *names, depth + 1), depth + 1))
+            for i, piece in enumerate(some.beside):
                 words = Text(f"“{piece.words}”", style=look.own)
-                if piece.place is None:
+                if piece.node is None:
                     words.append("  no passage found that speaks to this", style=look.gap)
+                elif wide:
+                    branch((r, i), words)
+                    continue
                 lines.append((None, self._marked("↳", words, look.link), depth + 1))
-                if piece.place is not None:
-                    beside(piece, piece.quote)
+                if piece.node is not None:
+                    branch((r, i))
             if some.untouched:
                 lines.append((None, Text("Not used in what you wrote", style=look.soft), depth + 1))
-                for piece in some.untouched:
-                    beside(piece, _short(piece.quote))
+                for i in range(len(some.untouched)):
+                    branch((r, len(some.beside) + i))
         for number, question in self.search.further.get(node, []):
             entry = Text("You went on with  ", style=look.soft)
             entry.append(question, style=look.text)
             lines.append((Row(search=number), self._marked("↓", entry), depth))
+        return lines
+
+    def _pair(self, mark: str, words: Text, there: RenderableType, depth: int) -> Table:
+        """What the person wrote on the left, and what the sources have for it on the right."""
+        both = Table.grid(padding=(0, 3, 0, 0))
+        both.add_column(width=self._text(depth) * 2 // 5)
+        both.add_row(words, there)
+        return self._marked(mark or " ", both, self._look.link)
+
+    def _branch_lines(
+        self, path: Way, quote: str, depth: int, claim: Text | None = None
+    ) -> list[tuple[Row | None, RenderableType, int]]:
+        """A passage that stands below another one, with everything that goes on from it.
+
+        In the graph the person opens it. The path shows it open, but the branches of a passage
+        only once, because the same one can stand beside many reasonings. With `claim`, the words
+        of the person that it speaks to stand on the left of it, in the same line of the list.
+        """
+        there, search = path[-1], self.search
+        node, more = search.nodes[there], search.goes_on(there)
+        if self._as_path:
+            opened, whole = there not in self._told, False
+            self._told.add(there)
+            mark, style = "│", None
+        else:
+            # One that stands above itself would go on for ever.
+            opened = whole = path in self._opened
+            mark, style = "▾" if opened else "▸", self._look.node
+        inside = there in path[:-1:2]
+        order = search.path() if self._as_path else []
+        said = f"passage {order.index(there) + 1}" if there in order else ""
+        if more and not said and (inside or not opened):
+            said = "you went on from it" + (" above" if self._as_path else "")
+        if self._as_path and said and isinstance(path[-2], tuple):
+            r, i = path[-2]
+            if i >= len(search.reasonings[r].beside):
+                # Not used in the reasoning. Its text stands in the list as a passage of its own.
+                entry = self._about(node, said)
+                return [(Row(path), self._marked(mark, entry, style), depth)]
+        text = _passage(node.text, [quote]) if whole else Text(f"“{quote}”")
+        left = self._text(depth) * 2 // 5
+        room = min(self._text(depth) - left - 5, _PRINTED) if claim else self._room(depth)
+        printed = whole or not _is_plain(quote)
+        if self._as_path and inside:  # it is printed right above
+            printed = False
+        original = self._original(node, room) if printed else None
+        entry = self._marked(mark, Group(self._about(node, said), original or text), style)
+        if claim:
+            entry = self._pair("↳", claim, entry, depth)
+        lines: list[tuple[Row | None, RenderableType, int]] = [(Row(path), entry, depth)]
+        if opened and not inside:
+            if not self._as_path:
+                lines += self._need_lines(path, depth + 1)
+            else:
+                lines += self._open_lines(path, depth + 1)
+            lines += self._below_lines(path, depth + 1)
         return lines
 
     def _figure_lines(self) -> list[tuple[Row | None, RenderableType, int]]:
@@ -1709,11 +1830,18 @@ class Tui(App[None]):
         above = below = 0
         if row is None:
             above = int(depth < 2 and at > 0)
+        elif len(row.path) > 2 and isinstance(row.path[-2], tuple):
+            # Close to the words that it speaks to. Beside them it needs room to the next ones.
+            r, i = row.path[-2]
+            paired = i < len(self.search.reasonings[r].beside)
+            below = int(paired and self._text(depth) >= _BESIDE)
         elif row.line or row.place or (row.path and row.phrase is None and row.node):
             above, below = int(depth < 1), int(depth < 3)
         elif row.phrase is not None and self.search.nodes[row.node].needs[row.phrase].links:
             above = int(depth < 2)
-        return above, 1, below, 1 + self._step() * depth
+        if self._height < _SHORT:
+            above = below = 0
+        return above, 1, below, 1 + self._indent(depth)
 
     def say(self, line: str) -> None:
         self._said = line

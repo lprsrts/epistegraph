@@ -12,7 +12,7 @@ from difflib import SequenceMatcher
 from typing import TYPE_CHECKING
 
 from ..sources import libraries, mend
-from ..sources.passage import Place
+from ..sources.passage import Passage, Place
 from ..sources.source import PAGES, PARAS
 from ..store import Store
 from .backward import Beside, Link, Need, Node, Reasoning, Search
@@ -73,7 +73,8 @@ def save(store: Store, search: Search, person: str) -> None:
                     "SELECT id, text FROM node WHERE page = ? AND section = ? AND para = ?",
                     (place.page, place.section, place.para),
                 ).fetchone()
-                if known and known[1] != node.text:  # its phrases stood in the old text
+                if known and known[1] != node.text and not node.gone:
+                    # Its phrases stood in the old text.
                     db.execute("UPDATE node SET text = ? WHERE id = ?", (node.text, known[0]))
                     db.execute("DELETE FROM need WHERE node = ?", (known[0],))
                 made = (
@@ -85,6 +86,10 @@ def save(store: Store, search: Search, person: str) -> None:
                         (place.page, place.section, place.para, node.title, node.text, node.role),
                     ).lastrowid
                 )
+                if node.role:  # it can have come without one, beside a reasoning
+                    db.execute(
+                        "UPDATE node SET role = ? WHERE id = ? AND role = ''", (node.role, made)
+                    )
                 ids.append((node, made))
                 numbers.append(made)
             else:
@@ -121,7 +126,8 @@ def save(store: Store, search: Search, person: str) -> None:
                 db.execute(
                     "INSERT INTO reasoning(person, search, node, text, at, read_with)"
                     " VALUES (?, ?, ?, ?, ?, ?)",
-                    (person, number, numbers[some.node] or None, some.text, now, _packed(some)),
+                    (person, number, numbers[some.node] or None)
+                    + (some.text, now, _packed(search, some)),
                 )
     for some, id in ids:
         some.id = id
@@ -158,15 +164,18 @@ def load(store: Store, map: "Joined", person: str, number: int) -> Search:
     if parent is not None:
         search.given, search.about = way(store, parent, under)
         search.thread = thread(store, parent)
-    by_id = {node.id: i for i, node in enumerate(search.nodes) if i}
+    rows = store.db.execute(
+        "SELECT node, text, at, read_with FROM reasoning WHERE search = ? ORDER BY id", (number,)
+    ).fetchall()
+    _put_beside(store, map, person, search, rows)
+    _check(map, search.nodes[1:])
+    by_id = {node.id: i for i, node in enumerate(search.nodes) if node.id is not None}
     for further, asked, node in store.db.execute(
         "SELECT id, question, under FROM search WHERE parent = ? ORDER BY id", (number,)
     ):
         search.further.setdefault(by_id.get(node, 0), []).append((further, asked))
-    for node, text, at, packed in store.db.execute(
-        "SELECT node, text, at, read_with FROM reasoning WHERE search = ? ORDER BY id", (number,)
-    ):
-        search.reasonings.append(_unpacked(by_id.get(node, 0), text, at, packed))
+    for some, (node, *_) in zip(search.reasonings, rows, strict=True):
+        some.node = by_id.get(node, 0)
     search.computed = computations(store, person, number)
     return search
 
@@ -193,15 +202,8 @@ def _fill(store: Store, map: "Joined", person: str, search: Search) -> None:
 
     def put(id: int) -> int:
         if id not in position:
-            page, section, para, title, text, role, knows = store.db.execute(
-                "SELECT page, section, para, title, text, role, known_node.at FROM node"
-                " LEFT JOIN known_node ON known_node.node = node.id AND known_node.person = ?"
-                " WHERE id = ?",
-                (person, id),
-            ).fetchone()
-            node = Node(text, title, Place(page, section, para), role, known=bool(knows), id=id)
             position[id] = len(search.nodes)
-            search.nodes.append(node)
+            search.nodes.append(_kept_node(store, person, "id = ?", (id,)))
             todo.append((position[id], id))
         return position[id]
 
@@ -231,16 +233,84 @@ def _fill(store: Store, map: "Joined", person: str, search: Search) -> None:
             if left_out and not made.links:
                 made.looked = False  # it was found, but not in this library
             search.nodes[at].needs.append(made)
-    _check(map, search.nodes[1:])
+
+
+def _kept_node(store: Store, person: str, where: str, values: tuple) -> Node | None:
+    row = store.db.execute(
+        "SELECT id, page, section, para, title, text, role, known_node.at FROM node"
+        " LEFT JOIN known_node ON known_node.node = node.id AND known_node.person = ?"
+        f" WHERE {where}",
+        (person, *values),
+    ).fetchone()
+    if row is None:
+        return None
+    id, page, section, para, title, text, role, knows = row
+    return Node(text, title, Place(page, section, para), role, known=bool(knows), id=id)
+
+
+def _put_beside(
+    store: Store, map: "Joined", person: str, search: Search, rows: Sequence[tuple]
+) -> None:
+    """Read what the person wrote into a search, with the passages beside it as nodes.
+
+    A reasoning names a passage by its place, which is also the key of the kept passages. One from
+    the time when they were not kept is taken from the map, and when it is not there any more, the
+    piece that was shown is all that is left of it.
+    """
+    read = [(json.loads(packed), text, at) for _, text, at, packed in rows]
+    pieces = [some for data, _, _ in read for some in data["beside"] + data["untouched"]]
+    pieces = [(Place(**some["place"]), some) for some in pieces if some["place"]]
+    kept: dict[Place, Node | None] = {}
+    for place, _ in pieces:
+        if place not in kept:
+            where = "page = ? AND section = ? AND para = ?"
+            values = (place.page, place.section, place.para)
+            kept[place] = _kept_node(store, person, where, values)
+    missing = {
+        place: None for place, some in pieces if not _has(kept[place], some["quote"])
+    }  # asked for at once, because they can be on another computer
+    found = map.passages(missing) if missing else {}
+
+    def put(some: dict) -> int | None:
+        if not some["place"]:
+            return None
+        place, quote = Place(**some["place"]), some["quote"]
+        for i, node in enumerate(search.nodes):
+            if node.place == place and _has(node, quote):
+                return i
+        if _has(kept[place], quote):
+            node = kept[place]
+        elif _has(found.get(place), quote):
+            node = Node(found[place].text, some["title"], place)
+        else:
+            gone = kept[place] is not None or not map.unsure(place)
+            node = Node(quote, some["title"], place, gone=gone)
+        search.nodes.append(node)
+        return len(search.nodes) - 1
+
+    for data, text, at in read:
+        made = Reasoning(0, text, at)
+        made.beside = [Beside(some["words"], put(some), some["quote"]) for some in data["beside"]]
+        made.untouched = [put(some) for some in data["untouched"]]
+        search.reasonings.append(made)
+
+
+def _has(some: Node | Passage | None, quote: str) -> bool:
+    return some is not None and quote in some.text
 
 
 def _check(map: "Joined", nodes: Sequence[Node]) -> None:
-    """Mark each passage that does not stand at its place any more."""
+    """Mark each passage that does not stand at its place any more.
+
+    One that has more text there now, and still all that was kept, takes that text.
+    """
     found = map.passages([node.place for node in nodes if node.place])
     for node in nodes:
         passage = found.get(node.place)
         if passage is not None or not map.unsure(node.place):
-            node.gone = passage is None or passage.text != node.text
+            node.gone = passage is None or node.text not in passage.text
+            if not node.gone:
+                node.text = passage.text
 
 
 def _moved(id: int, text: str, new: Mapping[int, tuple[str, str]]) -> int | None:
@@ -470,14 +540,18 @@ def place_of(store: Store, node: int) -> tuple[Place, str]:
     return Place(page, section, para), title
 
 
-def _packed(some: Reasoning) -> str:
-    whole = asdict(some)
-    return json.dumps({key: whole[key] for key in ("beside", "untouched")}, ensure_ascii=False)
+def _packed(search: Search, some: Reasoning) -> str:
+    """Write down the passages beside a reasoning, by their places."""
 
+    def row(words: str, node: int | None, quote: str) -> dict:
+        there = search.nodes[node] if node is not None else None
+        return {
+            "words": words,
+            "title": there.title if there else "",
+            "quote": quote,
+            "place": asdict(there.place) if there else None,
+        }
 
-def _unpacked(node: int, text: str, at: str, packed: str) -> Reasoning:
-    def read(rows: list[dict]) -> list[Beside]:
-        return [Beside(**{**row, "place": row["place"] and Place(**row["place"])}) for row in rows]
-
-    data = json.loads(packed)
-    return Reasoning(node, text, at, read(data["beside"]), read(data["untouched"]))
+    beside = [row(piece.words, piece.node, piece.quote) for piece in some.beside]
+    untouched = [row("", node, search.nodes[node].text) for node in some.untouched]
+    return json.dumps({"beside": beside, "untouched": untouched}, ensure_ascii=False)

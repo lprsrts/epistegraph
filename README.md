@@ -68,9 +68,11 @@ Type a question and press Enter. Type `/` for the commands. The closest one stay
 | Ctrl+O | lists your searches |
 | Escape | closes a list, or stops the search. What was found until then is kept |
 
+Every passage is a place to go on from, also one that stands beside your reasoning: ask about it, write about it, and do the same with the passages that this brings, as deep as you like. When you come back from a question, you are where you asked it.
+
 A question can go on from what you see, so "why?" is enough. Everything you find is kept, and later searches build on it.
 
-The colours mean the same in every theme: one for the phrases that connect passages, one for what is missing, and one for what you wrote yourself. By default the screen follows your terminal, `night` when it is dark and `paper` when it is light.
+The colours mean the same in every theme: one for the phrases that connect passages, one for what is missing, and one for what you wrote yourself. By default the screen takes the background and the colours of your terminal, also when it is transparent, and follows it when it turns dark or light. `/theme` changes that: choose one theme for always, or under `auto when dark` and `auto when light` one for each, such as `night` and `paper`, the colours of the owl.
 
 In Ghostty and kitty, passages of a PDF file appear as they are printed, with their formulas. Other terminals show the text, where formulas are often broken. Enter opens the page.
 
@@ -80,6 +82,7 @@ In Ghostty and kitty, passages of a PDF file appear as they are printed, with th
 epistegraph ask "Why ...?"              # the passages, in the order to read them
 epistegraph ask --after 3 "But ...?"    # go on from search 3
 epistegraph reason 3 "I think ..."      # your reasoning on search 3
+epistegraph ask --after 3 --on 5 "why?" # about passage 5 of search 3, as `show` numbers it
 epistegraph show 3 --json               # the whole search, for another program
 epistegraph add                         # what is new in the folders you added
 epistegraph compute "integrate(x**3/(exp(x) - 1), (x, 0, oo))"
@@ -244,7 +247,9 @@ A few words mean one thing everywhere, in the code too: a **source** is one file
 | `rerank_on`, `_file`, `_url`, `_model` | `EPISTEGRAPH_RERANK_ON`, ... | port 8091, `qwen3-reranker-0.6b` | the same for the model that puts passages in order |
 | `vision_on`, `_file`, `_url`, `_model` | `EPISTEGRAPH_VISION_ON`, ... | port 8092, `qwen3-vl-4b` | the same for the model that looks at figures |
 | `read_model` | `EPISTEGRAPH_READ_MODEL` | not set: no question is answered | the model that searches, as `provider:model` |
-| `theme` | `EPISTEGRAPH_THEME` | `auto` | the look of the screen, by its name in `/theme` |
+| `theme` | `EPISTEGRAPH_THEME` | `auto` | the look of the screen, by its name in `/theme`. `auto` takes one of the next two |
+| `theme_dark` | `EPISTEGRAPH_THEME_DARK` | `terminal` | the look when the terminal is dark |
+| `theme_light` | `EPISTEGRAPH_THEME_LIGHT` | `terminal` | the look when the terminal is light |
 | `library_on` | `EPISTEGRAPH_LIBRARY_ON` | not set | the computer with a further library, by its name for ssh |
 | `add_to` | `EPISTEGRAPH_ADD_TO` | `here` | where new files are read and kept: `here`, or `there` on the computer of `library_on` |
 | `reader` | `EPISTEGRAPH_READER` | the one in `docling/venv` in the home folder | the Python of the environment with Docling |
