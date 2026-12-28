@@ -1,6 +1,7 @@
 """Settings, read from environment variables and from the settings file."""
 
 import json
+import math
 import os
 import tempfile
 from collections.abc import Mapping
@@ -20,6 +21,7 @@ NAMES = (
     "rerank_url",
     "vision_url",
     "read_model",
+    "most_calls",
     "reader",
     "library_on",
     "add_to",
@@ -36,6 +38,7 @@ NAMES = (
     "theme_light",
 )
 HERE, DIRECT = "here", "direct"  # places of a model that are not the name of a host
+NO_LIMIT = "endless"  # for `most_calls`
 THERE = "there"  # the computer of `library_on`, as the place for new sources
 
 _EMBED_URL = "http://127.0.0.1:8090/v1/embeddings"
@@ -65,15 +68,16 @@ class Settings:
     its model. `rerank_url`: the reranking server. `vision_url`: the server with the model that
     looks at figures. `embed_ssh`: the host through which ssh reaches both servers, or None when
     they are asked directly. `read_model`: the model that reads the passages, named as Pydantic AI
-    names it, "provider:model", or None when none is set. `reader`: the Python of the environment
-    with Docling. `embed_on`, `rerank_on`, `vision_on`: where these models run, HERE, DIRECT or the
-    name of a host for ssh, and None for what `embed_ssh` says. `embed_file`, `rerank_file`,
-    `vision_file`: which model runs when that is HERE, by its name or as the path of a GGUF file.
-    `library_on`: the host, reached with ssh, that holds a further library, or None. `add_to`: where
-    new sources are read and kept, HERE or THERE, which is that host.
-    `rerank_model`, `vision_model`: the names that these servers get. `theme`: the look of the
-    screen, by its name in `screen/looks.py`, or "auto" for `theme_dark` in a dark terminal and
-    `theme_light` in a light one.
+    names it, "provider:model", or None when none is set. `most_calls`: with it a search follows the
+    phrases by itself, and asks that often at the most. It can be infinite, and None is one
+    step. `reader`: the Python of the environment with Docling. `embed_on`, `rerank_on`,
+    `vision_on`: where these models run, HERE, DIRECT or the name of a host for ssh, and None
+    for what `embed_ssh` says. `embed_file`, `rerank_file`, `vision_file`: which model runs when
+    that is HERE, by its name or as the path of a GGUF file. `library_on`: the host, reached
+    with ssh, that holds a further library, or None. `add_to`: where new sources are read and
+    kept, HERE or THERE, which is that host. `rerank_model`, `vision_model`: the names that
+    these servers get. `theme`: the look of the screen, by its name in `screen/looks.py`, or
+    "auto" for `theme_dark` in a dark terminal and `theme_light` in a light one.
     """
 
     home: Path
@@ -86,6 +90,7 @@ class Settings:
     vision_url: str
     read_model: str | None
     reader: Path
+    most_calls: float | None = None
     library_on: str | None = None
     add_to: str = _DEFAULTS["add_to"]
     embed_on: str | None = None
@@ -166,7 +171,8 @@ def read(environ: Mapping[str, str] = os.environ) -> Settings:
 
     The value of a setting is its environment variable, such as EPISTEGRAPH_HOME for `home`. When
     that is missing or empty, it is the value in the settings file, and without one the default.
-    `embed_ssh`, `library_on` and `read_model` have no default. `~` is expanded in the paths.
+    `embed_ssh`, `library_on`, `read_model` and `most_calls` have no default. `~` is expanded in the
+    paths.
     The settings file and the file with the kept keys and sign-ins are `epistegraph/settings.json`
     and `epistegraph/auth.json` under XDG_CONFIG_HOME, by default under `~/.config`.
 
@@ -194,6 +200,9 @@ def read(environ: Mapping[str, str] = os.environ) -> Settings:
         rerank_url=values.get("rerank_url", _RERANK_URL),
         vision_url=values.get("vision_url", _VISION_URL),
         read_model=values.get("read_model"),
+        most_calls=_number(values["most_calls"], label("most_calls"))
+        if "most_calls" in values
+        else None,
         reader=Path(reader).expanduser(),
         embed_file=values.get("embed_file"),
         rerank_file=values.get("rerank_file"),
@@ -276,6 +285,14 @@ def default(name: str) -> str | None:
     return _DEFAULTS.get(name)
 
 
+def shown(settings: Settings, name: str) -> str | None:
+    """The value of a setting as a person reads and writes it, or None when it is not set."""
+    value = getattr(settings, name)
+    if value is None:
+        return None
+    return NO_LIMIT if value == math.inf else str(value)
+
+
 def variable_of(name: str) -> str:
     """Return the environment variable of the setting `name`."""
     return f"EPISTEGRAPH_{name.upper()}"
@@ -344,6 +361,9 @@ def _checked(name: str, value: str) -> str:
             provider, _, model = value.partition(":")
             if not provider or not model or _has_gap(value):
                 raise ValueError(f"{name} must have the form provider:model, not {value!r}")
+        case "most_calls":
+            _number(value, name)
+            return value.strip()
         case "home" | "reader":
             return _path(value, name)
         case "add_to":
@@ -359,6 +379,14 @@ def _checked(name: str, value: str) -> str:
             if value not in names:
                 raise ValueError(f"{name} cannot be {value!r}, only {', '.join(names)}")
     return value
+
+
+def _number(text: str, label: str) -> float:
+    if text.strip() == NO_LIMIT:
+        return math.inf
+    if not (text.strip().isdecimal() and int(text) > 0):
+        raise ValueError(f"{label} must be a whole number above 0, or {NO_LIMIT!r}: {text!r}")
+    return int(text)
 
 
 def _host(text: str, label: str) -> str:

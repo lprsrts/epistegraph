@@ -145,6 +145,11 @@ class Column(Widget):
         return max(min(WIDE, self.size.width - self.left - 2), 16)
 
     @property
+    def right(self) -> int:
+        """The columns after a text."""
+        return max(self.size.width - self.left - self.room, 0)
+
+    @property
     def is_short(self) -> bool:
         return self.app.size.height < _SHORT
 
@@ -166,6 +171,7 @@ class Column(Widget):
 
     def refresh_texts(self) -> None:
         """Draw again after something has changed that is not a step of the person."""
+        self.way.changed()
         self._cache.clear()
         self.draw(step=False)
 
@@ -383,9 +389,10 @@ class Column(Widget):
             lost = [one for one in some if one.words and one.words not in text_of]
             rows += text
         # They stay above the next text as they were, so that it does not move when it is entered.
-        listed = [one for one in some if not one.words or one in lost]
-        if len(some) == 1 and spot != TOP and not some[0].words:
-            listed = []  # what it leads to stands right below, with its own first line
+        listed = [one for one in some if not one.words or one.above or one in lost]
+        if len(some) == 1 and spot != TOP and not some[0].words and not some[0].beyond:
+            if some[0].is_gap or self.texts.title(some[0].to):
+                listed = []  # what it leads to stands right below, with its own first line
         if listed:
             if rows:
                 rows.append([])
@@ -459,7 +466,8 @@ class Column(Widget):
 
     def _words(self, some: Sequence[Branch], chosen: Branch | None, mode: str) -> list[Branch]:
         """The branches whose words are marked in a text, each words once, the chosen ones last."""
-        first = chosen if chosen and chosen.words else None
+        some = [one for one in some if not one.above]
+        first = chosen if chosen and chosen.words and not chosen.above else None
         if mode == "up":
             return [first] if first else []
         words = {one.words: one for one in some if one.words}
@@ -559,6 +567,11 @@ class Column(Widget):
 
     def label(self, branch: Branch) -> str:
         """What a line says of the text that it leads to."""
+        if branch.beyond:
+            asked = Spot("question", branch.search)
+            looks = "looking" if self.growing == asked else "nothing found"
+            more = any(one.above for one in self.texts.branches(asked))
+            return f"{looks} beyond {self._stands_at(branch.beyond)}{', which rests on:' * more}"
         if branch.words:
             owner = self.texts.searches.get(branch.search)
             node = owner.nodes[branch.node] if owner else None
@@ -566,6 +579,23 @@ class Column(Widget):
         if branch.to is None:
             return ""
         return " ".join((self.texts.title(branch.to) or self.texts.text(branch.to)).split())
+
+    def _stands_at(self, spot: Spot, beside: Spot | None = None) -> str:
+        """Where a passage stands, without its source when that is the one of `beside`."""
+        title = self.texts.title(spot)
+        source, _, page = title.rpartition(", ")
+        same = beside is None or self.texts.title(beside).rpartition(", ")[0] == source
+        return page if source and same else title
+
+    def _about(self, branch: Branch) -> str:
+        """What stands after a line."""
+        if branch.unused:
+            return "not used"
+        if not branch.above:
+            return ""
+        if branch.is_gap:
+            return "not found" if branch.looked else "not looked for yet"
+        return f"→ {self._stands_at(branch.to, Spot('passage', branch.search, branch.node))}"
 
     def sign(self, branch: Branch) -> tuple[str, Style]:
         """The sign before a line, and its colour."""
@@ -611,7 +641,8 @@ class Column(Widget):
             if is_wheel and abs(n - middle) == half and n != middle:
                 style = text = look.line
             line = Text(f"{sign} ", style)
-            about = "  not used" if one.unused else ""
+            about = self._about(one)
+            about = f"  {cut(about, room // 2)}" if about else ""
             count = f"  {n + 1} / {len(listed)}" if is_wheel and is_chosen and not pale else ""
             label = cut(self.label(one), room - 2 - len(about) - max(len(count), 10 * is_wheel))
             line.append(label, (look.came if pale else look.mark) if is_chosen else text)
@@ -630,6 +661,8 @@ class Column(Widget):
         if branch.is_gap:
             if self.growing is not None and self.growing == branch.key:
                 return Text(f"{spinner(self._count)} looking", look.question)
+            if branch.beyond or branch.above:
+                return None  # its line says it
             if branch.looked:
                 return Text("○ not in your sources", look.gap)
             return Text("○ not looked for yet", look.soft)
@@ -641,6 +674,8 @@ class Column(Widget):
         """In pale letters what the chosen words lead to. What its line says already is left out."""
         if said := self._said_of(branch):
             return self._drawn(said, self.room)
+        if branch.is_gap:
+            return []
         spot = branch.to
         if spot.kind in ("question", "reasoning", "figures") and not branch.words:
             if cell_len(self.label(branch)) <= self.room - 12:
@@ -667,7 +702,7 @@ class Column(Widget):
         rows = [self._drawn(Text("╌" * room, look.line), room)[0]]
         if said := self._said_of(branch):
             rows += self._drawn(said, room)
-        else:
+        elif not branch.is_gap:
             head = Text()
             if branch.words:
                 head.append(f"{cut(self.label(branch), room // 2)}  ", look.question)
@@ -776,7 +811,7 @@ class Column(Widget):
         if chosen and chosen.key == branch.key:
             self._go()
         else:
-            self.way.choose(self.way.here, branch)
+            self.way.pick(branch)
             self._moved()
 
     def _back(self, to: int) -> None:

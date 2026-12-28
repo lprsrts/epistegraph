@@ -252,8 +252,8 @@ def print_search(search: Search, as_json: bool) -> None:
         if figure.caption:
             print(textwrap.indent(one_line(figure.caption), "    "))
     print(f"\nsearch {search.id}")
-    if search.note:
-        print(search.note)
+    for line in filter(None, (search.note, search.stopped)):
+        print(line)
 
 
 def show_searches(person: str, words: Sequence[str], settings: config.Settings) -> None:
@@ -387,10 +387,8 @@ def show_settings(settings: config.Settings) -> None:
     print(f"settings (the file is {settings.settings}):")
     rows = []
     for name, origin in config.origins().items():
-        value = getattr(settings, name)
-        rows.append(
-            (name, "not set", "") if value is None else (name, one_line(str(value)), origin)
-        )
+        value = config.shown(settings, name)
+        rows.append((name, "not set", "") if value is None else (name, one_line(value), origin))
     names, values = (max(len(row[i]) for row in rows) for i in (0, 1))
     for name, value, origin in rows:
         print(f"  {name:{names}}  {value:{values}}  {origin}".rstrip())

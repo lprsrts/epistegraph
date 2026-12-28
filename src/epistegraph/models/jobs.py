@@ -240,7 +240,9 @@ def _key(settings: config.Settings, job: Job) -> str | None:
         return None
     parts = urlsplit(job.of(settings, "url"))
     if parts.scheme != "https" and parts.hostname not in _LOCAL_HOSTS:
-        raise RuntimeError(f"a key is only sent over https, not to {parts.scheme}://{parts.netloc}")
+        raise RuntimeError(
+            f"a key is only sent over https, and this address is {parts.scheme}://{parts.netloc}"
+        )
     return key
 
 

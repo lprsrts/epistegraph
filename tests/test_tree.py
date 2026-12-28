@@ -1,5 +1,6 @@
 """All questions are one tree, and reading on goes through it without getting lost."""
 
+import math
 import random
 import re
 
@@ -65,6 +66,66 @@ def test_reading_on_goes_three_texts_deep_and_then_to_what_is_left_above(tree):
     assert way.here.kind == "question"
 
 
+def read_all(way):
+    read = []
+    while way.read_on():
+        read.append(page(way))
+    return read
+
+
+@pytest.fixture
+def three():
+    """A question on the passages 1, 2 and 3, which rest on 4, 5 and 6."""
+    tree = Tree()
+    rests = {0: (1, 2, 3), 1: (4,), 2: (5,), 3: (6,), 4: (), 5: (), 6: ()}
+    tree.put(search_of(1, "What are term 1, term 2 and term 3?", rests))
+    tree.roots = [1]
+    return way_in(tree)
+
+
+def test_reading_goes_on_from_where_the_person_went_back_to(three):
+    for _ in range(4):
+        three.read_on()
+    assert page(three) == 5
+    three.back()
+    assert read_all(three) == [5, 3, 6]
+
+
+def test_reading_goes_on_from_the_line_that_the_person_marked(three):
+    for _ in range(6):
+        three.read_on()
+    three.back(three.question)
+    three.step(-1)
+    assert three.chosen().words == "term 2"
+    assert read_all(three) == [2, 5, 3, 6]
+    assert three.chosen().words == "term 1"
+    assert read_all(three) == [1, 4, 2, 5, 3, 6]
+
+
+def test_what_was_passed_over_is_read_last(three):
+    three.step(1)
+    assert read_all(three) == [2, 5, 3, 6, 1, 4]
+
+
+def test_a_marked_question_is_read_and_one_that_was_left_is_not_entered_again(three):
+    three.read_on()
+    search = three.tree.searches[1]
+    asked = search_of(2, "And why?", {0: (7,), 7: ()})
+    asked.parent, asked.under = 1, search.nodes[1].id
+    three.tree.put(asked)
+    search.further[1] = [(2, "And why?")]
+    three.step(1)
+    three.read_on()
+    assert three.here == Spot("question", 2)
+    three.read_on()
+    assert page(three) == 7
+    three.back()
+    three.back()
+    assert page(three) == 1
+    three.read_on()
+    assert page(three) == 4
+
+
 def test_what_the_person_enters_can_be_read_on_from_further_down(tree):
     way = way_in(tree)
     for _ in range(3):
@@ -100,6 +161,17 @@ def test_the_chosen_words_stay_when_others_come(tree):
     tree.searches[1].nodes[0].needs.insert(0, Need("What", links=[Link(6, "Text 6")]))
     assert way.chosen() == before
     assert way.at(way.here) == 2
+
+
+def test_reading_begins_at_the_first_words_also_when_their_passage_comes_last(tree):
+    first = tree.searches[1].nodes[0].needs[0]
+    late, first.links = first.links, []
+    way = way_in(tree)
+    assert way.chosen().words == "term 5"
+    first.links = late
+    assert way.chosen().words == "term 1"
+    way.read_on()
+    assert page(way) == 1
 
 
 def test_a_gap_that_is_filled_stays_chosen(tree):
@@ -140,14 +212,43 @@ def test_a_question_that_came_to_nothing_is_gone(tree):
     assert [some.to.search for some in tree.branches(TOP)] == [1]
 
 
-def test_a_passage_has_the_words_that_a_question_about_it_found(tree):
-    other = search_of(2, "Why?", {0: (1,), 1: (8,), 8: ()})
-    other.nodes[1].text = tree.searches[1].nodes[1].text = "Text 1 on term 2, term 6 and term 8."
-    tree.searches[1].further[1] = [(2, "Why?")]
-    tree.put(other)
-    some = tree.branches(Spot("passage", 1, 1))
-    assert [one.words for one in some] == ["term 2", "term 6", "term 8", ""]
-    assert tree.name(Spot("passage", 1, 1)) == tree.name(Spot("passage", 2, 1))
+def ask_about(tree, rests, gaps=None, question="And why?"):
+    """A question that was asked about passage 1 of the tree."""
+    asked = search_of(2, question, rests, gaps)
+    asked.parent, asked.under = 1, tree.searches[1].nodes[1].id
+    tree.searches[1].further[1] = [(2, question)]
+    tree.put(asked)
+    return Spot("question", 2)
+
+
+def test_a_question_that_finds_its_passage_again_shows_what_that_one_rests_on(tree):
+    before = tree.branches(Spot("passage", 1, 1))
+    asked = ask_about(tree, {0: (1,), 1: (8,), 8: ()}, {0: ["And why"], 1: ["a gap"]})
+    nothing, term, gap = tree.branches(asked)
+    assert nothing.is_gap and nothing.beyond == Spot("passage", 1, 1)
+    assert nothing.need.words == "And why"  # so that it can be looked for again
+    assert (term.words, term.to, term.above) == ("term 8", Spot("passage", 2, 2), True)
+    assert (gap.words, gap.is_gap, gap.above) == ("a gap", True, True)
+    assert [one.words for one in tree.branches(Spot("passage", 1, 1))[:-1]] == [
+        one.words for one in before
+    ]
+    way = way_in(tree, 2)
+    assert way.chosen() == term
+    assert read_all(way) == [8]
+
+
+def test_what_else_a_question_finds_stands_before_that(tree):
+    asked = ask_about(tree, {0: (1, 9), 1: (8,), 8: (), 9: ()})
+    new, term = tree.branches(asked)
+    assert (new.words, new.above, new.is_gap) == ("term 9", False, False)
+    assert (term.words, term.above) == ("term 8", True)
+
+
+def test_a_question_that_does_not_find_its_passage_is_as_any_other(tree):
+    asked = ask_about(tree, {0: (9,), 9: ()})
+    assert [(one.words, one.beyond, one.above) for one in tree.branches(asked)] == [
+        ("term 9", None, False)
+    ]
 
 
 def test_a_reasoning_leads_to_what_stands_beside_it_and_what_it_leaves_out(tree):
@@ -219,12 +320,18 @@ def test_reading_goes_down_first_and_then_to_the_next_beside_it(model_of):
 
     model._answer = answered
     find = model.find
-    model.find = lambda search, asked, wanted, n: (
-        [model.passages[i] for i in (1, 2, 3)] if asked else find(search, asked, wanted, n)
+    model.find = lambda search, asked, wanted: (
+        [model.passages[i] for i in (1, 2, 3)] if asked else find(search, asked, wanted)
     )
     search = Search("Why?")
     Searcher(
-        model.ask, model.find, lambda *_: [], lambda _: False, lambda *_: None, lambda _: None
+        model.ask,
+        model.find,
+        lambda *_: [],
+        lambda _: False,
+        lambda *_: None,
+        lambda _: None,
+        most=math.inf,
     ).run(search)
     search.id = 1
     tree = Tree()

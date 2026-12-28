@@ -61,7 +61,7 @@ class Store:
         (owner,) = self.db.execute("SELECT value FROM meta WHERE key = 'map'").fetchone()
         if owner != map:
             self.close()
-            raise ValueError(f"{path} belongs to the map {owner!r}, not to the map {map!r}")
+            raise ValueError(f"{path} belongs to the map {owner!r}, and the map {map!r} is open")
 
     def close(self) -> None:
         self.db.close()

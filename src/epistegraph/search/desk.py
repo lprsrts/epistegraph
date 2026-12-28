@@ -23,7 +23,7 @@ from . import compute, removal, trail
 from .backward import Need, Node, Room, Search, Searcher, Sentence
 from .compute import Computation
 
-_CANDIDATES = 60  # passages that the reranker sorts anew
+_CANDIDATES = 60  # passages that the reranker sorts anew in one step
 _CAPTION = 1.0  # how much worse a caption or a footnote counts, because it says little alone
 _AROUND = (2, 5)  # passages before and after one, that belong to it
 _NAMED = 3  # passages with the number that a phrase names
@@ -99,7 +99,7 @@ class Desk:
 
     def _work_on(self, search: Search, report: Report, work: Callable[[Searcher], object]) -> None:
         with self._open() as (map, store):
-            search.note, search.steps = "", []
+            search.note, search.stopped, search.steps = "", "", []
             worker = self._worker(map, store, report)
             try:
                 work(worker)
@@ -323,39 +323,39 @@ class Desk:
             )
 
         def find(
-            search: Search, asked: Sequence[str], wanted: Sequence[Sentence], n: int
-        ) -> list[Passage]:
+            search: Search, asked: Sequence[str], wanted: Sequence[Sentence]
+        ) -> Iterator[Passage]:
             """Passages near to any of the texts, sorted by how well they answer the question and
             how well they fit the sentence that they fit best.
             """
             texts = [*asked, *(text for pair in wanted for text in pair if text)]
             vectors = self._embed(texts, map.query_prefix)
-            some: list[Passage] = []
-            # The second time only when most of them are headings and other short lines.
-            for most in (4 * _CANDIDATES, 40 * _CANDIDATES):
+
+            def near(most: int) -> tuple[list[Passage], bool]:
                 nearest = [map.near(vector, most, search.sources) for vector in vectors]
-                near = [[some.place for some in row] for row in nearest]
-                places = list(dict.fromkeys(p for row in zip(*near, strict=False) for p in row))
+                rows = [[some.place for some in row] for row in nearest]
+                places = list(dict.fromkeys(p for row in zip(*rows, strict=False) for p in row))
                 found = map.passages(places)
-                some = _different([found[p] for p in places if p in found])
-                if len(some) >= _CANDIDATES:
-                    break
-            some = some[:_CANDIDATES]
-            try:
-                with self._one_at_a_time:
-                    server = self._reranker()
-                read = [_headed(passage) for passage in some]
-                answers = [rerank.scores(text, read, server) for text in asked]
-                fits = [rerank.scores(sentence, read, server) for sentence, _ in wanted]
-            except (rerank.NoAnswer, RuntimeError, OSError) as error:
-                search.note = f"The passages were not sorted by the reranker: {error}"
-                return some[:n]
-            score = [
-                _worth(passage, [row[i] for row in answers], [row[i] for row in fits])
-                for i, passage in enumerate(some)
-            ]
-            best = sorted(range(len(some)), key=lambda i: -score[i])
-            return [some[i] for i in best[:n]]
+                is_all = all(len(row) < most for row in rows)
+                return _different([found[p] for p in places if p in found]), is_all
+
+            def sort(some: list[Passage]) -> list[Passage]:
+                try:
+                    with self._one_at_a_time:
+                        server = self._reranker()
+                    read = [_headed(passage) for passage in some]
+                    answers = [rerank.scores(text, read, server) for text in asked]
+                    fits = [rerank.scores(sentence, read, server) for sentence, _ in wanted]
+                except (rerank.NoAnswer, RuntimeError, OSError) as error:
+                    search.note = f"The passages were not sorted by the reranker: {error}"
+                    return some
+                score = [
+                    _worth(passage, [row[i] for row in answers], [row[i] for row in fits])
+                    for i, passage in enumerate(some)
+                ]
+                return [some[i] for i in sorted(range(len(some)), key=lambda i: -score[i])]
+
+            return in_steps(near, sort)
 
         def keep(search: Search) -> None:
             trail.save(store, search, self._person)
@@ -367,7 +367,8 @@ class Desk:
         def known(place: Place) -> bool:
             return trail.is_known(store, map, self._person, place)
 
-        return Searcher(self._ask, find, around, known, report, keep, self._room)
+        most = self._settings.most_calls
+        return Searcher(self._ask, find, around, known, report, keep, self._room, most)
 
 
 def _tell_away(search: Search, map: Joined) -> None:
@@ -375,6 +376,28 @@ def _tell_away(search: Search, map: Joined) -> None:
     if map.away and map.away not in search.note:
         missed = f"Only the sources on this computer were searched: {map.away}"
         search.note = " ".join(filter(None, (search.note, missed)))
+
+
+def in_steps(
+    near: Callable[[int], tuple[list[Passage], bool]],
+    sort: Callable[[list[Passage]], list[Passage]],
+) -> Iterator[Passage]:
+    """All passages, the best first, as far as somebody takes them. `near` gives those nearest in
+    meaning, for so many places, and whether that is all there is. `sort` puts a part of them in
+    order. That takes time, so each part is only sorted when the one before is used up.
+    """
+    most, given = 4 * _CANDIDATES, set[Place]()
+    some, is_all = near(most)
+    while True:
+        new = [passage for passage in some if passage.place not in given]
+        if len(new) < _CANDIDATES and not is_all:  # many can be headings and other short lines
+            most *= 10
+            some, is_all = near(most)
+            continue
+        if not new:
+            return
+        given |= {passage.place for passage in new[:_CANDIDATES]}
+        yield from sort(new[:_CANDIDATES])
 
 
 def _headed(passage: Passage) -> str:

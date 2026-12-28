@@ -10,7 +10,7 @@ knows a screen or a file. The searches come from the desk, one after the other a
 """
 
 from collections.abc import Hashable, Iterable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 from ..sources.figures import Figure
 from .backward import Need, Node, Reasoning, Search
@@ -45,6 +45,10 @@ class Branch:
     sources do not have it. `quote` is the piece of the other text that the words lead to.
     `unused`: a passage that the person did not use in what they wrote. `node` is the passage that
     needs it, by its position in the search `search`.
+
+    A question about a passage often finds that passage again. Then `beyond` is that passage, in the
+    gap that says that there is nothing else, and `above` marks what goes on from its words, which
+    stand there and not in the question.
     """
 
     to: Spot | None = None
@@ -56,6 +60,8 @@ class Branch:
     search: int = 0
     node: int = 0
     n: int = 0  # tells two gaps with the same words apart
+    beyond: Spot | None = None
+    above: bool = False
 
     @property
     def key(self) -> Hashable:
@@ -351,23 +357,43 @@ class Tree:
         return [Branch(Spot("computation", key, n)) for n in range(many)]
 
     def _needs(self, spot: Spot, some: Search) -> list[Branch]:
-        """The words that a text rests on. For a passage also those that were found when the person
-        asked about it, since they are of the same text.
+        """The words that a text rests on, in their order. For a question about a passage that finds
+        it again, what that one rests on stands in its place.
         """
-        found = self._needs_in(spot.search, spot.at, some)
-        node = some.nodes[spot.at]
-        if spot.kind == "passage":
-            told = {one.words for one in found}
-            for number, _ in some.further.get(spot.at, []):
-                key = self.key(number)
-                other = self.searches.get(key)
-                for n, same in enumerate(other.nodes) if other else ():
-                    if n and same.place == node.place and not same.gone:
-                        more = self._needs_in(key, n, other)
-                        found += [one for one in more if one.words not in told]
-        text = self.text(spot)
+        found = self._in_order(self._needs_in(spot.search, spot.at, some), self.text(spot))
+        asked = self._asked_from(some) if spot.kind == "question" else None
+        again = [one for one in found if asked and one.to and self._is_same(one.to, asked)]
+        if not again:
+            return found
+        rest = [one for one in found if one not in again]
+        if all(one.is_gap for one in rest):
+            whole = [one for one in rest if one.words.strip(" ?!.") in ("", self._bare(spot))]
+            need = (whole or again)[0].need
+            nothing = Branch(looked=True, need=need, search=spot.search, beyond=asked)
+            rest = [nothing, *(one for one in rest if one not in whole)]
+        for to in dict.fromkeys(one.to for one in again):
+            more = self._in_order(self._needs_in(to.search, to.at, some), self.text(to))
+            rest += [replace(one, above=True) for one in more]
+        return rest
+
+    def _bare(self, spot: Spot) -> str:
+        return self.text(spot).strip(" ?!.")
+
+    def _in_order(self, found: list[Branch], text: str) -> list[Branch]:
         at = {one.key: text.find(one.words) if one.words else -1 for one in found}
         return sorted(found, key=lambda one: (at[one.key] < 0, at[one.key]))
+
+    def _is_same(self, one: Spot, other: Spot) -> bool:
+        return self.name(one) == self.name(other)
+
+    def _asked_from(self, some: Search) -> Spot | None:
+        """The passage that a question was asked about."""
+        if some.parent is None or some.under is None:
+            return None
+        key = self.key(some.parent)
+        nodes = self.searches[key].nodes if key in self.searches else []
+        at = next((n for n, node in enumerate(nodes) if n and node.id == some.under), 0)
+        return Spot("passage", key, at) if at else None
 
     def _needs_in(self, key: int, node: int, some: Search) -> list[Branch]:
         found: list[Branch] = []
@@ -448,7 +474,8 @@ class Way:
     branch that is chosen.
 
     Each function that moves returns whether anything changed. `read` has the names of the passages
-    that were read since the question, so that reading on does not come to them again.
+    that were read since the question, so that reading on does not come to them again. When the
+    person moves by hand, it goes on from there: what comes after that text counts as not read.
     """
 
     def __init__(self, tree: Tree) -> None:
@@ -457,6 +484,8 @@ class Way:
         self.read: set[Hashable] = set()
         self._chosen: dict[Spot, Hashable] = {}
         self._base = 0  # the position of the text that was entered last by the person itself
+        self._moved = self._picked = False  # by hand since the last reading on, and to a branch
+        self._ahead: set[Hashable] | None = None  # what comes after that, once it is asked for
 
     @property
     def here(self) -> Spot:
@@ -466,18 +495,16 @@ class Way:
         return self.tree.branches(self.here)
 
     def at(self, spot: Spot, some: list[Branch] | None = None) -> int:
-        """The number of the chosen branch of a text. The first time it is the first new one, and
-        it stays that when more branches come.
+        """The number of the chosen branch of a text. What the person chose stays that when more
+        branches come. Until then it is the first new one, also when that comes later than others,
+        so that reading begins at the beginning.
         """
         some = self.tree.branches(spot) if some is None else some
         key = self._chosen.get(spot)
         for n, one in enumerate(some):
             if one.key == key:
                 return n
-        first = next((n for n, one in enumerate(some) if self._is_new(one)), 0)
-        if some:
-            self.choose(spot, some[first])
-        return first
+        return next((n for n, one in enumerate(some) if self._is_new(one)), 0)
 
     def chosen(self, spot: Spot | None = None) -> Branch | None:
         spot = spot or self.here
@@ -486,6 +513,47 @@ class Way:
 
     def choose(self, spot: Spot, branch: Branch) -> None:
         self._chosen[spot] = branch.key
+
+    def pick(self, branch: Branch) -> None:
+        """Take the branch that the person points at."""
+        self.choose(self.here, branch)
+        self._by_hand(picked=True)
+
+    def _by_hand(self, picked: bool = False) -> None:
+        self._moved, self._picked, self._ahead = True, picked, None
+
+    def changed(self) -> None:
+        """Take note that the tree has other texts now."""
+        self._ahead = None
+
+    def _comes_after(self) -> set[Hashable]:
+        """The names of all passages that reading on comes to from here, read or not."""
+        if self.question is None:
+            return set()
+        todo: list[Spot | None] = []
+        for n in range(self.question, len(self.spots)):
+            spot = self.spots[n]
+            some = self.tree.branches(spot)
+            keys = [one.key for one in some]
+            key = self._chosen.get(spot)
+            first = keys.index(key) if key in keys else 0
+            todo += [one.to for one in some[first + (n < len(self.spots) - 1) :]]
+        found: set[Hashable] = set()
+        while todo:
+            spot = todo.pop()
+            if spot is None or spot.kind != "passage" or self.tree.name(spot) in found:
+                continue
+            found.add(self.tree.name(spot))
+            todo += [one.to for one in self.tree.branches(spot)]
+        return found
+
+    def _is_read(self, spot: Spot) -> bool:
+        name = self.tree.name(spot)
+        if name not in self.read or not self._moved:
+            return name in self.read
+        if self._ahead is None:
+            self._ahead = self._comes_after()
+        return name not in self._ahead
 
     def led(self, at: int = -1) -> Branch | None:
         """The branch that led to the text at a position of the way, None for the top."""
@@ -524,6 +592,7 @@ class Way:
         self.spots = self.tree.walk(spots)
         self._base = min(self._base, len(self.spots) - 1)
         self._chosen = {}
+        self.changed()
         for mark, (key, place) in chosen.items():
             if (spot := self.tree.find(mark)) is None:
                 continue
@@ -542,7 +611,7 @@ class Way:
         new = min(max(now + by, 0), len(some) - 1)
         if not some:
             return False
-        self.choose(self.here, some[new])
+        self.pick(some[new])
         return new != now
 
     def position(self, spot: Spot | None) -> int | None:
@@ -557,9 +626,13 @@ class Way:
         to = len(self.spots) - 2 if to is None else to
         if not 0 <= to < len(self.spots) - 1:
             return False
+        self._up(to)
+        self._by_hand()
+        return True
+
+    def _up(self, to: int) -> None:
         self.spots = self.spots[: to + 1]
         self._base = min(self._base, to)
-        return True
 
     def enter(self, branch: Branch, above: int | None = None, by_hand: bool = True) -> None:
         """Go down to the text of a branch, from the last text or the one at `above`."""
@@ -567,19 +640,19 @@ class Way:
         if (there := self.position(branch.to)) is not None and there <= above:
             self.back(there)
             return
-        self.spots = self.spots[: above + 1]
-        self._base = min(self._base, above)
+        self._up(above)
         self.choose(self.here, branch)
         self.spots.append(branch.to)
         self.read.add(self.tree.name(branch.to))
-        self.at(self.here)
         if by_hand:
             self._base = above + 1
+            self._by_hand()
 
     def go(self, spots: list[Spot]) -> None:
         """Take a whole way, with the branches that lead along it."""
         self.spots = spots
         self._base = len(spots) - 1
+        self._by_hand()
         for spot, there in zip(spots, spots[1:], strict=False):
             name = self.tree.name(there)
             for one in self.tree.branches(spot):
@@ -598,13 +671,15 @@ class Way:
             branch.to is not None
             and branch.to.kind == "passage"
             and not self.tree.is_known(branch.to)
-            and self.tree.name(branch.to) not in self.read
+            and not self._is_read(branch.to)
             and self.position(branch.to) is None
         )
 
     def next(self) -> tuple[int, Branch] | None:
-        """Where reading on goes: what the chosen words lead to, else the nearest words above that
-        were not followed. None when all near ones are read.
+        """Where reading on goes: what the chosen words lead to, else the next words that were not
+        followed, in this text or the nearest one above. None when all near ones are read.
+
+        What the person has just marked or come back from is read also when it was read before.
         """
         question, last = self.question, len(self.spots) - 1
         if question is None:
@@ -614,8 +689,15 @@ class Way:
             if n >= (own if n >= own else question) + NEAR:
                 continue
             some = self.tree.branches(self.spots[n])
-            if n == last and some and self._is_new(one := some[self.at(self.here, some)]):
-                return n, one
+            if not some:
+                continue
+            at = self.at(self.spots[n], some)
+            if n == last and self._moved and self.here in self._chosen:
+                there = some[at].to
+                if there and (self._picked or there.kind == "passage"):
+                    if self.position(there) is None:
+                        return n, some[at]
+            some = some[at:] + some[:at]
             if one := next((one for one in some if self._is_new(one)), None):
                 return n, one
         return None
@@ -623,10 +705,14 @@ class Way:
     def read_on(self) -> bool:
         """Go to the next text. At the end go back to the question and return False."""
         found = self.next()
+        if self._moved:
+            self.read -= self._comes_after()
+            self._moved = self._picked = False
         if found:
             self.enter(found[1], found[0], by_hand=False)
             return True
         if self.question is not None:
-            self.back(self.question)
+            self._up(self.question)
+            self._chosen.pop(self.here, None)  # it begins again at the first words
         self.read.clear()
         return False

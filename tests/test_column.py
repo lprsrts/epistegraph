@@ -2,7 +2,9 @@
 
 import asyncio
 import random
+import threading
 from contextlib import contextmanager
+from dataclasses import replace
 
 import pytest
 from test_desk import Stubbed
@@ -117,6 +119,23 @@ def test_a_question_grows_and_is_read_on(screen):
         assert "Passage number1x says" in shown(screen)  # what its first words lead to
         await press("space", "left", "left", "left")
         assert screen.column.way.here == TOP and "? why 1" in shown(screen)
+
+    drive(screen, run)
+
+
+def test_a_question_is_one_step_and_the_person_grows_it(screen):
+    async def run(press, _):
+        screen.desk._settings = replace(screen.desk._settings, most_calls=None)
+        await press(*"why 1", "enter", "space")
+        assert beside_bar(screen).startswith("Book, p. 0")
+        assert "not looked for yet" in shown(screen)
+        assert "→ look for it" in below_line(screen)
+        assert "Passage number1x says" not in shown(screen)
+        await press("space")
+        assert "You have read what is here" in str(screen.line.placeholder)
+        await press("tab", "right", "right")
+        assert "Passage number1x says" in shown(screen)
+        assert "Passage number3x says" not in shown(screen)
 
     drive(screen, run)
 
@@ -238,6 +257,12 @@ def test_a_question_asked_in_a_passage_hangs_below_it(screen):
         kinds = [spot.kind for spot in screen.column.way.spots]
         assert kinds == ["top", "question", "passage", "question"]
         assert screen.typed == ""
+        await press("left")
+        assert "? and why" in beside_bar(screen)  # also when nothing else goes on from there
+        assert "→ open" in below_line(screen)
+        await press("right")
+        assert "? and why" in beside_bar(screen)
+        assert screen.column.way.here.kind == "question"
         await press("ctrl+n")
         assert len(screen.texts.branches(TOP)) == 1
 
@@ -712,5 +737,135 @@ def test_removing_with_any_keys_keeps_the_way_whole(screen, seed):
                 await press("escape")
             await press("ctrl+z")
         assert texts_in(screen) == before
+
+    drive(screen, run)
+
+
+@pytest.mark.parametrize("size", [(170, 40), (80, 24)])
+def test_a_long_question_stays_as_wide_as_the_texts(screen, size):
+    keep(screen, search_of(1, "What is term 1?", {0: (1,), 1: ()}))
+    asked = "why does the energy of a photon rest on its frequency " * 3
+
+    async def run(press, _):
+        await press("right", *asked)
+        line, column = screen.line, screen.column
+        assert screen.typed == asked
+        assert line.region.right <= column.region.x + column.left + column.room
+        assert line.size.height >= 2 and line.wrapped_document.height == line.size.height
+        await press("up")
+        assert screen.typed == asked and line.cursor_location[1] < len(asked)
+
+    drive(screen, run, size)
+
+
+def test_a_command_has_the_line_until_it_is_gone(screen):
+    async def run(press, _):
+        await press(*"/the")
+        assert screen.typed == "/the" and isinstance(screen.line, tui.Composer)
+        assert screen._shown[0].title == "/theme"
+        await press("escape", *"why")
+        assert screen.typed == "why" and isinstance(screen.line, tui.Thought)
+        await press("escape", *"/t", "backspace", "backspace", *"so")
+        assert screen.typed == "so" and isinstance(screen.line, tui.Thought)
+        assert not screen._shown
+
+    drive(screen, run)
+
+
+def test_a_pasted_text_is_one_question(screen):
+    async def run(press, pilot):
+        screen.line.insert("why 1\nand more")
+        await press("enter")
+        assert "? why 1 and more" in shown(screen)
+        screen.line.insert("/theme")
+        await pilot.pause()
+        await press()
+        assert isinstance(screen.line, tui.Composer) and screen._shown[0].title == "/theme"
+
+    drive(screen, run)
+
+
+@pytest.mark.parametrize("asked", ["short?", "a long question " * 12])
+def test_what_alone_hangs_below_a_text_is_always_seen(screen, asked):
+    search = search_of(1, "What is term 1?", {0: (1,), 1: ()})
+    search.reasonings = [Reasoning(1, asked, beside=[Beside("so")])]
+    keep(screen, search)
+
+    async def run(press, _):
+        await press("right", "right")
+        assert f"✎ {asked[:6]}" in beside_bar(screen)
+
+    drive(screen, run)
+
+
+def test_space_waits_for_a_search_and_then_begins_at_its_first_passage(screen, monkeypatch):
+    step = threading.Semaphore(0)
+
+    def ask(question, report, *_):
+        search = search_of(0, question, {0: (1, 2), 1: (), 2: ()})
+        search.id = None
+        needs = search.nodes[0].needs
+        links = [need.links for need in needs]
+        for need in needs:
+            need.links = []
+        for n in (None, 1, 0):  # the passage for the first words comes last
+            if n is not None:
+                needs[n].links = links[n]
+            report(search, "")
+            step.acquire()
+        keep(screen, search)
+        report(search, "")
+        return search
+
+    monkeypatch.setattr(screen.desk, "ask", ask)
+
+    def chosen():
+        return screen.column.way.chosen().words
+
+    async def run(press, pilot):
+        async def until(there):
+            for _ in range(200):
+                await pilot.pause(0.01)
+                if there():
+                    return
+            raise AssertionError(shown(screen))
+
+        await pilot.press(*["space" if c == " " else c for c in "term 1 and term 2"], "enter")
+        await until(lambda: "Esc stop the search" in below_line(screen))
+        await pilot.press("space")
+        assert "still being found" in below_line(screen)
+        step.release()
+        await until(lambda: chosen() == "term 2")
+        assert "Space read on" in below_line(screen)
+        step.release()
+        await until(lambda: chosen() == "term 1")
+        step.release()
+        await press("space")
+        assert "Text 1 on" in beside_bar(screen)
+        await press("space")
+        assert "Text 2 on" in beside_bar(screen)
+        assert "Space write your own words" in below_line(screen)
+
+    drive(screen, run)
+
+
+def test_a_question_that_finds_its_own_passage_shows_what_is_new(screen):
+    asked = search_of(2, "And why?", {0: (1,), 1: (8,), 8: ()}, {0: ["And why"], 1: ["a gap"]})
+    first = search_of(1, "What is term 1?", {0: (1,), 1: ()})
+    first.nodes[1].text = asked.nodes[1].text
+    keep(screen, first)
+    asked.parent, asked.under = first.id, first.nodes[1].id
+    keep(screen, asked)
+
+    async def run(press, _):
+        await press("right", "right", "right")
+        assert screen.column.way.here.kind == "question"
+        text = beside_bar(screen)
+        assert "○ nothing found beyond p. 1, which rests on:" in text
+        assert "¶ “term 8”  → p. 8" in text
+        assert "○ “a gap”  not found" in text or "○ “a gap”  not looked for yet" in text
+        assert "“And why”" not in text
+        await press("space")
+        assert screen.column.texts.node(screen.column.way.here).place.page == 8
 
     drive(screen, run)

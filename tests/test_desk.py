@@ -1,13 +1,16 @@
 """A question can be asked about any passage on the screen, and is found again below it."""
 
+import math
 from contextlib import contextmanager
 from dataclasses import replace
 
 import pytest
 
+from epistegraph import config
 from epistegraph.config import Settings
 from epistegraph.search import desk as desk_module
-from epistegraph.search.desk import Desk
+from epistegraph.search.desk import Desk, in_steps
+from epistegraph.sources.passage import Passage, Place
 from epistegraph.store import Store
 
 RESTS = {0: (1,), 1: (), 2: (3,), 3: ()} | dict.fromkeys(range(4, 20), ())
@@ -28,6 +31,7 @@ class Stubbed(Desk):
             vision_url="",
             read_model=None,
             reader=home / "python",
+            most_calls=math.inf,
         )
         super().__init__(settings, "me", self._no_server, self._no_server, model.ask)
         self._library, self._model = library, model
@@ -162,3 +166,36 @@ def test_another_model_reads_the_next_question(tmp_path, library, model_of, monk
     monkeypatch.setattr(desk_module.reading, "reader", lambda some: some.read_model)
     desk.read_with(settings)
     assert desk._ask == "test:other" != before and desk._settings is settings
+
+
+def test_the_ranking_goes_on_to_the_last_passage_and_sorts_only_what_is_taken():
+    book = [Passage(Place(n, "s", 1), "", "") for n in range(3000)]
+    sorted_, asked = [], []
+
+    def near(most):
+        asked.append(most)
+        return book[:most], most > len(book)
+
+    def sort(some):
+        sorted_.append(len(some))
+        return some[::-1]
+
+    row = in_steps(near, sort)
+    assert next(row).place.page == 59
+    assert (sorted_, asked) == ([60], [240])
+    rest = [some.place.page for some in row]
+    assert sorted([59, *rest]) == list(range(3000))
+    assert len(asked) == 3
+
+
+def test_the_number_of_calls_can_be_set_and_be_without_an_end(tmp_path):
+    def read(**more):
+        return config.read({"XDG_CONFIG_HOME": str(tmp_path), **more})
+
+    assert read().most_calls is None and config.shown(read(), "most_calls") is None
+    assert read(EPISTEGRAPH_MOST_CALLS="200").most_calls == 200
+    endless = read(EPISTEGRAPH_MOST_CALLS="endless")
+    assert endless.most_calls == math.inf and config.shown(endless, "most_calls") == "endless"
+    for wrong in ("0", "-3", "many"):
+        with pytest.raises(ValueError, match="MOST_CALLS"):
+            read(EPISTEGRAPH_MOST_CALLS=wrong)

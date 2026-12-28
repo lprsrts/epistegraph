@@ -24,6 +24,7 @@ if TYPE_CHECKING:
 
 _ABOUT = {
     "home": "the folder with your sources, searches and everything made from them",
+    "most_calls": "follow the phrases by itself, with this many calls to the model at the most",
     "read_model": "the model that selects and connects the passages",
     "library_on": "another computer that holds a further library, by its name for ssh",
     "add_to": "where new files are read and kept: here, or there on that computer",
@@ -815,10 +816,10 @@ class Commands:
         origins = config.origins()
         choices = []
         for name in _ABOUT:
-            value = getattr(self._app.settings, name)
+            value = config.shown(self._app.settings, name)
             variable = config.variable_of(name)
             wins = f", set by {variable}" if origins[name] == variable else ""
-            shown = "not set" if value is None else str(value).replace(str(Path.home()), "~", 1)
+            shown = "not set" if value is None else value.replace(str(Path.home()), "~", 1)
             choices.append(Choice(name, f"{name:<12} {shown}", f"{_ABOUT[name]}{wins}"))
         about = "what each does, where it runs and whether it works"
         choices.append(Choice(None, "models", about))
@@ -884,26 +885,29 @@ class Commands:
         else:
             said = f"In a {setting.removeprefix('theme_')} terminal, auto is {name} now."
             if settings.theme != looks.AUTO:
-                said += f" The theme is still {settings.theme}, not auto."
+                said += f" The theme is still {settings.theme}. Choose auto to use it."
         self._app.say(said)
 
     def _setting(self, name: str) -> None:
         if name == "read_model":
             self.model(self.settings)
             return
-        now = getattr(self._app.settings, name)
+        now = config.shown(self._app.settings, name)
         picker = Picker(
             f"{name}: {_ABOUT[name]}",
             lambda value: self._save(name, value, self.settings),
             free=lambda text: self._save(name, text, self.settings),
-            start="" if now is None else str(now),
+            start=now or "",
             back=self.settings,
         )
-        choices = [] if now is None else [Choice(str(now), str(now), "as it is now")]
+        choices = [] if now is None else [Choice(now, now, "as it is now")]
         if name == "add_to":
             host = self._app.settings.library_on or "the computer of library_on"
             about = {config.HERE: "on this computer", config.THERE: f"on {host}"}
             choices = [Choice(value, value, text) for value, text in about.items()]
+        if name == "most_calls" and now != config.NO_LIMIT:
+            about = "until your sources have nothing new, which can take hours"
+            choices.append(Choice(config.NO_LIMIT, config.NO_LIMIT, about))
         if config.origins()[name] != "default":
             choices.append(Choice(None, "Go back to the default", "remove it from the settings"))
         picker.choices = choices
@@ -915,7 +919,7 @@ class Commands:
         else:
             config.keep(name, value)
         self._app.reopen()
-        said = f"{name} is {getattr(self._app.settings, name) or 'not set'} now."
+        said = f"{name} is {config.shown(self._app.settings, name) or 'not set'} now."
         variable = config.variable_of(name)
         if config.origins()[name] == variable:
             said = f"Kept, but the environment variable {variable} wins as long as it is set."

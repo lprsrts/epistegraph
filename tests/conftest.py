@@ -69,10 +69,10 @@ class Model:
         quote = f"Passage number{i}x says"
         return {"passage": at, "quote": quote, "role": "statement", "needs": needs}
 
-    def find(self, search, asked, wanted, n):
+    def find(self, search, asked, wanted):
         texts = " ".join([*asked, *(some for some, _ in wanted)])
         numbers = [int(some) for some in re.findall(r"term(\d+)x", texts)] or [min(self.rests)]
-        return [self.passages[i] for i in numbers][:n]
+        return [self.passages[i] for i in numbers]
 
     def ask(self, prompt: str) -> str:
         self.prompts.append(prompt)
@@ -85,12 +85,17 @@ class Model:
             return {"other": "", "wanted": [], "parts": []}
         if "Now they type:" in prompt:
             return {"goes_on": False, "full": "Asked in full?", "other": "", "parts": []}
-        if "Choose the 1 to 6 passages" in prompt:
-            number = int(re.search(r"^\[0\] \(Book, p\. (\d+)\)", prompt, re.M)[1])
-            return {"steps": [{**self._choice(number), "for": [0]}], "open": []}
+        if "Judge each of these passages" in prompt:
+            first, *others = re.findall(r"^\[\d+\] \(Book, p\. (\d+)\)", prompt, re.M)
+            if "Chosen before" in prompt:
+                return {"steps": [], "others": list(range(len(others) + 1)), "open": []}
+            steps = [{**self._choice(int(first)), "for": [0]}]
+            return {"steps": steps, "others": list(range(1, len(others) + 1)), "open": []}
         if "Judge each choice" in prompt:
             chosen = re.findall(r"^Passage \(Book, p\. (\d+)\):", prompt, re.M)
             return {"holds": [int(some) not in self.rejects for some in chosen]}
+        if "=== Text 1 " in prompt:
+            return {"named": [[] for _ in re.findall(r"^=== Text \d+ ", prompt, re.M)]}
         if "Their own reasoning:" in prompt:
             return self._beside(prompt)
         phrases = [int(some) for some in re.findall(r"=== Phrase \d+: “term(\d+)x”", prompt)]

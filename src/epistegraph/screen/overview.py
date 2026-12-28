@@ -141,6 +141,7 @@ class Overview:
                 if gap:
                     looked = row.branch.looked
                     about = "not in your sources" if looked else "not looked for yet"
+                    about = "" if row.branch.beyond else about
                 elif is_again:
                     about = "shown above"
                 else:

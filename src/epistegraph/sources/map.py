@@ -27,7 +27,7 @@ def _open_set(path: Path, dim: int) -> tuple[numpy.ndarray, numpy.ndarray]:
     file = path.with_suffix(".par.ids")
     # `numpy.fromfile` drops the bytes of an incomplete id without a word.
     if file.stat().st_size % 8:
-        raise ValueError(f"{file} has {file.stat().st_size} bytes, not a multiple of 8")
+        raise ValueError(f"{file} has {file.stat().st_size} bytes, which is no multiple of 8")
     ids = numpy.fromfile(file, dtype=numpy.int64)
 
     file = path.with_suffix(".par.f32")

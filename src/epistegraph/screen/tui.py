@@ -48,6 +48,7 @@ from .reader import Reader
 
 _ASK, _REASON, _COMPUTE = "Ask", "Reason", "Compute"  # what the line is for
 _BUSY = "Something is growing already. Esc stops it."
+_COMING = "Passages are still being found."
 _LEAST = 15  # letters of a reasoning, so that there is something to compare
 _AT_ONCE = 6  # pictures that are made ahead at a time, so that a step does not wait for them
 _LOOSE = 5  # computations outside a question that the top shows
@@ -164,6 +165,8 @@ def _steering(**own: str) -> list[BindingType]:
 
 
 class Composer(_Steers, Input):
+    """The line for a command, for what a picker asks and for what is to be found."""
+
     BINDINGS: ClassVar[list[BindingType]] = [
         Binding("enter", "submit", show=False),
         Binding("tab", "app.turn", show=False),
@@ -178,7 +181,7 @@ class Composer(_Steers, Input):
 
 
 class Thought(_Steers, TextArea):
-    """The line for what the person thinks, which grows with it."""
+    """The line for a question, a reasoning or a computation, which grows with it."""
 
     BINDINGS: ClassVar[list[BindingType]] = [
         Binding("enter", "app.send", show=False, priority=True),
@@ -186,6 +189,12 @@ class Thought(_Steers, TextArea):
         Binding("escape", "app.stop", show=False, priority=True),
         *_steering(home="cursor_line_start", up="cursor_up", down="cursor_down"),
     ]
+
+    def action_side(self, key: str, own: str) -> None:
+        """At its first and its last row, Up and Down go on in the column."""
+        row = self.wrapped_document.location_to_offset(self.cursor_location).y
+        edge = {"up": 0, "down": self.wrapped_document.height - 1}
+        super().action_side(key, "" if row == edge.get(key) else own)
 
     async def _on_key(self, event: events.Key) -> None:
         if event.is_printable and self.app.press(event.character):
@@ -241,8 +250,9 @@ class Tui(App[None]):
     }
     Thought {
         border: none; height: auto; max-height: 6; padding: 0; width: 1fr;
-        background: transparent; color: $own; scrollbar-size-vertical: 1;
+        background: transparent; scrollbar-size-vertical: 1;
     }
+    Thought.own { color: $own; }
     Thought:focus { border: none; background-tint: transparent; }
     Thought .text-area--cursor-line { background: transparent; }
     """
@@ -255,7 +265,7 @@ class Tui(App[None]):
         Binding("ctrl+d", "remove", "", priority=True),
         Binding("ctrl+z", "bring_back", "", priority=True),
         Binding("ctrl+q", "leave", "", priority=True),
-        # Sent by the terminal, not by a person.
+        # Sent by the terminal itself.
         Binding(looks.DARK_KEY, "daylight(False)", "", priority=True),
         Binding(looks.LIGHT_KEY, "daylight(True)", "", priority=True),
     ]
@@ -276,6 +286,7 @@ class Tui(App[None]):
         self.growth: Growth | None = None
         self._last: Search | None = None  # that work was done on
         self._mode = _ASK
+        self._commanding = False  # the line has a command
         self._own_at: Spot | None = None  # the text that the person writes a reasoning about
         self._sum: Computation | None = None  # the one that waits for the person to agree
         self._removed: list[tuple[Removed, str, list[Hashable]]] = []  # each with where it was
@@ -547,7 +558,7 @@ class Tui(App[None]):
         room = max(self._width - (10 if ticking else 6), 20)
         most = max(min(int(self._height * 0.4), self._height - 19), 3)  # what is around it takes 19
         self._lines = laid_out(self._shown, room, len(self._shown) if ticking else most)
-        # Textual counts every row of a list for what is around it, not only those that are seen.
+        # Textual counts every row of a list for what is around it, also those that are hidden.
         rows = min(sum(len(line.rows) for line in self._lines), most)
         choices.styles.height = ticks.styles.height = rows
         self.query_one(Files).styles.height = most
@@ -790,12 +801,12 @@ class Tui(App[None]):
 
     @property
     def line(self) -> Composer | Thought:
-        """The one of the two that the person writes in now."""
+        """The one of the two that the person types in now."""
         return self.query_one(Thought if self._writes_long else Composer)
 
     @property
     def _writes_long(self) -> bool:
-        return self._mode == _REASON and self._picker is None and not self.column.overview
+        return not (self._commanding or self._picker or self.column.overview)
 
     @property
     def typed(self) -> str:
@@ -808,6 +819,12 @@ class Tui(App[None]):
 
     def write(self, text: str) -> None:
         """Put this into the line."""
+        if self._picker is None and not self.column.overview:
+            is_command = text.startswith("/") and self._mode != _REASON
+            if is_command != self._commanding:
+                self.line.clear()
+                self._commanding = is_command
+                self._show_line()
         line = self.line
         if isinstance(line, Thought):
             line.text = text
@@ -821,7 +838,8 @@ class Tui(App[None]):
         typed = self.typed
         self._mode = mode
         self._own_at = self.column.way.here
-        self.query_one(Thought).placeholder = "What do you say yourself?"
+        invited = "What do you say yourself?" if mode == _REASON else ""
+        self.query_one(Thought).placeholder = invited
         self._show_line()
         self.write(typed)
         self._tell_line()
@@ -834,6 +852,7 @@ class Tui(App[None]):
         said = "Find" if self.column.overview else "›" if self._picker else self._mode
         label.update(f"{said} ")
         label.set_class(said == _REASON, "own")
+        thought.set_class(self._mode == _REASON, "own")
         if not (self._picker and self._picker.files):
             self.line.focus()
 
@@ -851,7 +870,7 @@ class Tui(App[None]):
         if self.is_typing or self.column.overview:
             return False
         if sign == " ":
-            if not self._writes_long:  # else the line waits for their words, and stays
+            if self._mode != _REASON:  # else the line waits for their words, and stays
                 self.steer("space")
             return True
         if sign == "?":
@@ -859,8 +878,10 @@ class Tui(App[None]):
             self.column.draw()
             self._tell_line()
             return True
-        if sign == "/" and self._writes_long:
-            self._set_mode(_ASK)
+        if sign == "/":
+            self.say("")
+            if self._mode == _REASON:
+                self._set_mode(_ASK)
             self.write("/")
             return True
         if self._said:
@@ -871,10 +892,14 @@ class Tui(App[None]):
         if self.column.overview and self._picker is None:
             self.column.overview.find(event.value)
             self.column.draw()
+        elif self._commanding and self._picker is None and not self.typed:
+            self.write("")  # the command is gone, so a question can be typed again
         self.refresh_picker()
         self._tell_line()
 
     def on_text_area_changed(self, event: TextArea.Changed) -> None:
+        if self._writes_long and self._mode != _REASON and self.typed.startswith("/"):
+            self.write(self.typed)  # it was pasted
         self._tell_line()
 
     # What the keys do.
@@ -940,16 +965,30 @@ class Tui(App[None]):
         if way.question is None:
             self._enter()
             return
-        if self.column.read_on():
+        if self._waits():
+            self.say(_COMING)
             return
-        spot = way.here
-        if self.growth and self.growth.at == spot:
-            self.say("Passages are still being found.")
+        if self.column.read_on():
             return
         if not self.typed:
             self._set_mode(_REASON)
             end = "You have read it all. What do you say yourself?"
+            if self._is_open(way.spots[way.question].search):
+                end = "You have read what is here. What do you say yourself?"
             self.query_one(Thought).placeholder = end
+
+    def _is_open(self, number: int) -> bool:
+        """Whether phrases of this search were not looked for yet."""
+        search = self.texts.searches.get(number)
+        return search is not None and any(
+            not (need.looked or search.nodes[node].known) for node, need in search.open()
+        )
+
+    def _waits(self) -> bool:
+        """Whether all that is there is read, and the search that the text is in finds more."""
+        way = self.column.way
+        is_growing = self.growth is not None and self.growth.at in way.spots
+        return is_growing and not self.column.more and way.next() is None
 
     def on_column_scrolled(self) -> None:
         self._tell_line()
@@ -1281,10 +1320,13 @@ class Tui(App[None]):
         way, chosen = self.column.way, self.column.way.chosen()
         if self._mode == _REASON:
             keys = [("Tab", "ask a question instead", "turn")]
-            keys += [("→", "read again", "steer('right')")] if chosen else []
+            does = "look for it" if chosen and chosen.is_gap else "read again"
+            keys += [("→", does, "steer('right')")] if chosen else []
             return [*keys, ("?", "keys", "help_keys")]
         keys = []
-        if self.column.more or way.question is not None:
+        if self._waits():
+            keys.append(("Esc", "stop the search", "stop"))
+        elif self.column.more or way.question is not None:
             keys.append(("Space", self._space(), "steer('space')"))
         if self.column.is_tall and way.here != TOP:
             keys.append(("↑↓", "scroll", ""))
@@ -1292,7 +1334,7 @@ class Tui(App[None]):
             keys.append(("Home", "to the question", "steer('home')"))
         if chosen and chosen.is_gap and chosen.need and not self.growth:
             keys.append(("→", "look for it", "steer('right')"))
-        elif chosen and way.here == TOP:
+        elif chosen and chosen.to and (way.here == TOP or chosen.to.kind != "passage"):
             keys.append(("→", "open", "steer('right')"))
         return [*keys, ("?", "keys", "help_keys")]
 
@@ -1353,13 +1395,13 @@ class Tui(App[None]):
         elif not (typed := self.typed.strip()):
             self._open_here()
         elif self._mode == _COMPUTE:
-            self._submit_sum(typed)
+            self._submit_sum(" ".join(typed.splitlines()))
         elif self.growth:
             self.say(_BUSY)
         elif self._mode == _REASON:
             self._reason(typed)
         else:
-            self._ask(typed)
+            self._ask(" ".join(typed.splitlines()))
 
     def _open_here(self) -> None:
         """Open the page of the text, or change what was computed."""
@@ -1455,13 +1497,14 @@ class Tui(App[None]):
 
     def _look_for(self, branch: Branch) -> None:
         search = self.texts.searches[branch.search]
+        before = len(branch.need.links)
 
         def ended(why: str) -> None:
-            if not why and not branch.need.links:
+            if not why and len(branch.need.links) == before:
                 self.say("Not found in your sources.")
 
         self._grow(
-            f"Looking for “{cut(branch.words, 24)}”",
+            f"Looking for “{cut(branch.words, 24)}”" if branch.words else "Looking once more",
             branch.key,
             lambda report: self.desk.grow(search, branch.node, branch.need, report),
             ended=ended,
@@ -1475,8 +1518,7 @@ class Tui(App[None]):
             self.column.way.back(at - 1)
         self.texts.drop(spot)
         if not self.typed and self._picker is None and not self.column.overview:
-            self._mode = mode
-            self._show_line()
+            self._set_mode(mode)
             self.write(text)
 
     def _grow(
@@ -1525,6 +1567,8 @@ class Tui(App[None]):
         if self.column.overview:
             self.column.overview.changed()
         self.column.refresh_texts()
+        if self._said == _COMING and not self._waits():
+            self.say("")
         self._tell_line()
         self._show_originals()
 
@@ -1853,7 +1897,8 @@ class Tui(App[None]):
     def _fit(self) -> None:
         """Set everything for the new size."""
         for name in ("#write", "#state", "#line"):
-            self.query_one(name).styles.padding = (0, 2, 0, self.column.left)
+            right = 2 if name == "#line" else self.column.right  # the keys can need more room
+            self.query_one(name).styles.padding = (0, right, 0, self.column.left)
         self.reader.formulas.clear()
         self.column.fresh()
         self._tell_line()

@@ -5,7 +5,7 @@
 
 # Epistegraph
 
-I study from books, papers, lecture notes and my own code, and when I have a question I want to read the passages that settle it, not a model's opinion of them. Epistegraph finds those passages and puts them in the order in which they build on each other. The reasoning stays with you.
+I study from books, papers, lecture notes and my own code, and when I have a question I want to read the passages that settle it myself. Epistegraph finds those passages and puts them in the order in which they build on each other. The reasoning stays with you.
 
 Ask why a motor turns, and you get the passage that says it, then the passage with the law it uses, then the one that defines the field in that law. That chain is the epistegraph. You can read it from the foundations up to your question, or open it from the question down.
 
@@ -85,7 +85,7 @@ Type a question and press Enter. Type `/` for the commands. The closest one stay
 
 | Key | What it does |
 | --- | --- |
-| Space | reads on: to the next passage that you have not read, up to three deep, and at the end to a line for your own words |
+| Space | reads on: to the next passage that you have not read, up to three deep, and at the end to a line for your own words. When you went back or marked another line, it goes on from there |
 | Up, Down | choose other words of the text, or another line. In a long text they scroll |
 | Right | reads what stands below. On words without a passage, looks for one that gives it |
 | Left, Home | back up, and back to the question |
@@ -132,14 +132,15 @@ flowchart TD
     question["Question"] --> near["Passages near it"]
     map --> near
     near -->|"the model chooses, and judges each choice"| chosen["Passages that the question turns on"]
-    chosen --> phrases["Phrases that they use without giving them"]
-    phrases -->|"numbers such as (7.36), the text around, the nearest passages"| near
+    chosen --> phrases["Phrases that they rest on"]
+    phrases -->|"where you ask: numbers such as (7.36), the text around, the nearest passages"| near
     chosen --> path["The path from the foundations to the question"]
 ```
 
 - Code finds every quote again in its source, letter for letter. What is not there is thrown away.
+- The model judges every passage that it sees, and gets the next ones when none fits. After two batches without a fitting one the search for that phrase ends.
 - A phrase that no passage explains stays in the graph, marked as not found. So you see where your sources end.
-- A search goes on until every phrase was looked up and nothing new turns up that the question needs. A broad question can take many calls to the reading model. Escape stops it, on the command line Ctrl+C, and what was found until then is kept.
+- A question brings the passages that it turns on, each with the phrases that it rests on. The graph then grows where you want more: go to a phrase and press →, or ask a question of your own. A search can also follow the phrases by itself, `epistegraph set most_calls 30` allows it 30 calls to the model. Escape stops it, on the command line Ctrl+C, and what was found until then is kept.
 - The figures that fit the question are drawn below the passages, in the colours of the terminal.
 
 ## What it reads
@@ -156,7 +157,7 @@ A wiki is read article by article and split into sources of up to 20,000 article
 
 A changed file is read again, a moved one keeps its place. In a git repository it leaves out what git ignores.
 
-The passages near a question are sent to the provider of your reading model. So `.env` files, key files, files that hold a private key, and notes with a word like "password" or "secret" in their name are left out. This looks at names, not for passwords inside other files. `add` says what it left out, and why.
+The passages near a question are sent to the provider of your reading model. So `.env` files, key files, files that hold a private key, and notes with a word like "password" or "secret" in their name are left out. This looks at names only, so a password inside another file is not noticed. `add` says what it left out, and why.
 
 ## Computing
 
@@ -200,7 +201,7 @@ The first time, you are asked whether Epistegraph may be put there, for which it
 - The reading goes on there when your computer sleeps or the connection is lost, and `epistegraph add` shows it again. Ctrl+C stops it.
 - `epistegraph add` without a file looks for changes in the folders of both places. A file stays where it was added first, unless you say `--there` or `--here`.
 - A question is asked in both places, and `/library` limits it. Enter opens the file on your computer. When it is not there any more, the copy is fetched into `fetched` in the home folder.
-- `epistegraph remove` takes a source out there and deletes the copy, but not your file.
+- `epistegraph remove` takes a source out there and deletes the copy. Your file stays.
 - `epistegraph there COMMAND` runs any other command on that computer. So a file that is there already, such as the export of a wiki, is added with `epistegraph there add FILE`.
 
 Both must find passages with the same model. The connection is that of ssh, and no port is opened. When the computer is off, your own sources are searched alone, and the search says so. When its graphics card is full, PDF files are read with the processor, about one page in a second.
@@ -286,6 +287,7 @@ A few words mean one thing everywhere, in the code too: a **source** is one file
 | `rerank_on`, `_file`, `_url`, `_model` | `EPISTEGRAPH_RERANK_ON`, ... | port 8091, `qwen3-reranker-0.6b` | the same for the model that puts passages in order |
 | `vision_on`, `_file`, `_url`, `_model` | `EPISTEGRAPH_VISION_ON`, ... | port 8092, `qwen3-vl-4b` | the same for the model that looks at figures |
 | `read_model` | `EPISTEGRAPH_READ_MODEL` | not set: no question is answered | the model that searches, as `provider:model` |
+| `most_calls` | `EPISTEGRAPH_MOST_CALLS` | not set: a question is one step | with a number, a search follows the phrases by itself and asks the model that often at the most. `endless` goes on until your sources have nothing new, which can take hours |
 | `theme` | `EPISTEGRAPH_THEME` | `auto` | the look of the screen, by its name in `/theme`. `auto` takes one of the next two |
 | `theme_dark` | `EPISTEGRAPH_THEME_DARK` | `terminal` | the look when the terminal is dark |
 | `theme_light` | `EPISTEGRAPH_THEME_LIGHT` | `terminal` | the look when the terminal is light |
