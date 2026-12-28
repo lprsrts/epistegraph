@@ -272,6 +272,18 @@ def test_what_fails_gives_the_words_back(screen, monkeypatch):
     drive(screen, run)
 
 
+def test_the_sign_of_a_job_goes_away_when_it_is_done(screen):
+    async def run(press, pilot):
+        screen.job = tui.Job("Reading a book", None)
+        await pilot.pause(0.4)
+        assert "Reading a book" in shown(screen)
+        screen.job.ended = screen.job.began
+        await pilot.pause(0.4)
+        assert "Reading a book" not in shown(screen)
+
+    drive(screen, run)
+
+
 def test_a_search_goes_on_when_the_person_walks_away(screen, monkeypatch):
     go_on = asyncio.Event()
     real = screen.desk.ask

@@ -332,3 +332,37 @@ def test_words_over_two_lines_are_marked_on_both(page):
     signs = [(1, (0, 0, WIDE, HIGH), (0, 0))]
     ((one, other),) = crop.places(page, signs, ["show wave properties. The wavelength"])
     assert one[1] < other[1] and other[0] < one[0]
+
+
+def test_a_box_that_ends_in_the_next_line_does_not_show_half_of_it():
+    alone, others = write(50, 60, FIRST[0]), write(50, 72, FIRST[1])
+    boxes = [(box(50, 51, 300, 68), FIRST[0], None, False)]  # to the middle of the second line
+    assert crop.passage(pdf(alone + others), 1, boxes, **FORM) == crop.passage(
+        pdf(alone), 1, boxes, **FORM
+    )
+
+
+def test_words_beside_an_equation_are_not_cut():
+    drawn = write(200, 100, "L = h / p") + write(50, 112, "as is known")
+    boxes = [
+        (box(200, 91, 260, 107), "L = h / p", None, True),
+        (box(50, 200, 420, 212), "", None, False),
+    ]
+    picture = Image.open(
+        io.BytesIO(base64.b64decode(crop.passage(pdf(drawn), 1, boxes, **FORM)[2]))
+    )
+    left = picture.getchannel("A").crop((0, 0, 100, picture.height))
+    assert left.getbbox() is None
+
+
+def test_a_line_that_its_box_cuts_is_whole():
+    drawn = write(50, 60, FIRST[0])
+    whole = crop.passage(pdf(drawn), 1, [(box(50, 50, 300, 63), FIRST[0], None, False)], **FORM)
+    cut = crop.passage(pdf(drawn), 1, [(box(50, 50, 300, 58), FIRST[0], None, False)], **FORM)
+
+    def ink(made):
+        picture = Image.open(io.BytesIO(base64.b64decode(made[2]))).getchannel("A")
+        left, top, right, bottom = picture.getbbox()
+        return right - left, bottom - top
+
+    assert abs(ink(whole)[1] - ink(cut)[1]) <= 1

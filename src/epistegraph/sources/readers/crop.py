@@ -52,6 +52,8 @@ BESIDE = 0.35  # of the height of a letter: how far a mark stands from its word 
 PALE = 0.4  # how much of its ink a letter keeps that is not quoted
 SLIVER = 4  # points: a lower strip at a cut is the rest of another line
 APART = 0.7  # of the height of a letter: what is closer to a line of text belongs to it
+NEAR = 20  # points above and below a piece in which the lines beside it begin
+REACH = 9  # points: how far the lines of a piece reach out of its box at most
 PAPER = 235  # the light from which a dot is paper
 DRAWN = 0.5  # the part of a drawing that is paper at least
 
@@ -399,6 +401,61 @@ def lines_with(file, quote, text, first, last, pieces):
     return parts
 
 
+def lines_at(signs, piece, left, right):
+    """Return the upper and the lower edge of the lines of a piece, and the edges of the letters of
+    other lines between them.
+
+    The box of a text can end in the middle of the next line, or cut its own last one, and what
+    stands beside an equation can begin between its lines. `left` and `right` say how much of the
+    page is cut out. Words belong to the piece when the middle of most of their letters is in it.
+    """
+    top, bottom = piece[1], piece[3]
+    near = [
+        sign
+        for sign in signs
+        if sign[1][3] > top - NEAR
+        and sign[1][1] < bottom + NEAR
+        and sign[1][2] > left
+        and sign[1][0] < right
+    ]
+    lines, of = lines_of(near)
+    own, other = [], []
+    for n in range(len(lines)):
+        runs = []  # words that stand together
+        mine = (sign for sign, line in zip(near, of, strict=True) if line == n)
+        for sign in sorted(mine, key=lambda sign: sign[1][0]):
+            if runs and sign[1][0] - runs[-1][-1][1][2] <= max(sign[3], 1):
+                runs[-1].append(sign)
+            else:
+                runs.append([sign])
+        for run in runs:
+            run = [edges for _, edges, *_ in run]
+            inside = 2 * sum(top <= (edges[1] + edges[3]) / 2 <= bottom for edges in run)
+            if inside == len(run):  # then what is seen of them decides
+                seen = sum(max(min(e[3], bottom) - max(e[1], top), 0) for e in run)
+                inside += 1 if 2 * seen >= sum(e[3] - e[1] for e in run) else -1
+            (own if inside > len(run) else other).extend(run)
+    above = min([top - 2, *(e[1] - 1 for e in own if top - e[1] < REACH)])
+    below = max([bottom + 2, *(e[3] + 1 for e in own if e[3] - bottom < REACH)])
+    found = []
+    for first, high, last, low in other:
+        if low <= above or high >= below:
+            continue
+        # The ink reaches a little over the edges of a letter. What a letter of the piece stands on
+        # stays.
+        edges = first, high, last, low
+        first, high, last, low = first - 0.5, high - 0.5, last + 0.5, low + 0.5
+        for some in own:
+            if _touch(edges, some):
+                if high + low > some[1] + some[3]:
+                    high = some[3]
+                else:
+                    low = some[1]
+        if high < low:
+            found.append((first, high, last, low))
+    return above, below, found
+
+
 def is_lost(first, last, many, written, same):
     """Say whether too many of the letters `first` to `last` of a text are not in its pieces.
 
@@ -529,7 +586,7 @@ def laid(file, page, boxes, line, cell, columns, quote):
     """Return the ink of a passage in whole cells, its pieces for `places`, and how many pixels a
     point has. None when the quote is not in what can be cut out.
     """
-    from PIL import Image, ImageOps
+    from PIL import Image, ImageChops, ImageOps
 
     wide, high = cell
     held = []  # for each box its pieces: the page and the edges in points
@@ -568,34 +625,35 @@ def laid(file, page, boxes, line, cell, columns, quote):
                 min(p[0] for n, p in places if n == number and abs(p[0] - piece[0]) < room / 2)
             )
     parts, below, pieces = [], 0, []
-    last, before = None, 0
+    last, before = None, (0, 0, 0)  # where the last one ends, and its page, its left and upper edge
     for part in shown:
         number, piece = part.number, part.piece
         left = min(column[number], key=lambda some: abs(some - piece[0])) - 2
         right = min(left + room, piece[2] + 3)
         whole = sheets[number]
-        top, bottom = max(piece[1] - 2, 0), piece[3] + 2
-        if last is not None and number == before and top > last - 8:
-            gap = top - last
-            if gap < 0:  # only the edges of the two boxes
-                top, gap = last, 0
-            below += round(min(max(gap, 0), line) * scale)
+        top, bottom, strange = lines_at(signs_of(file, number), piece, left, right)
+        top = max(top, 0)
+        # When they overlap, they lie on each other as on the page.
+        if last is not None and number == before[0]:
+            if top > last - 8 or (left == before[1] and top > before[2]):
+                below += min(round(top * scale) - round(last * scale), round(line * scale))
         cut = [round(edge * scale) for edge in (left, top, right, bottom)]
         picture = whole.crop(cut)
-        for some, ink_left in ((part.strange, 0), (part.pale, PALE)):
+        for some, ink_left in ((part.strange + strange, 0), (part.pale, PALE)):
             for edges in some:
                 moved = zip(edges, cut[:2] * 2, strict=True)
                 _fade(picture, [edge * scale - corner for edge, corner in moved], ink_left)
         _trim(picture, part.cut, round(SLIVER * scale))
         parts.append((picture, below))
         pieces.append((number, piece, (-cut[0] / scale, (below - cut[1]) / scale)))
-        below += parts[-1][0].height
-        last, before = bottom, number
+        below += picture.height
+        last, before = bottom, (number, left, top)
     across = min(math.ceil(room * scale / wide), columns)
-    down = math.ceil(below / high)
+    down = math.ceil(max(at + part.height for part, at in parts) / high)
     letters = Image.new("L", (across * wide, down * high))
     for part, at in parts:
-        letters.paste(part, (0, at))
+        edges = 0, at, part.width, at + part.height
+        letters.paste(ImageChops.lighter(letters.crop(edges), part), edges)
     return letters, pieces, scale
 
 

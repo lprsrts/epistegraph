@@ -770,8 +770,10 @@ class Tui(App[None]):
             last = self.job.lines[-1] if self.job.lines else ""
             doing = "  ".join(filter(None, (self.job.title, last)))
         self.column.doing = doing
-        if doing or before:
+        if doing:
             self.column.spin()
+        elif before:  # it is done, so it goes away
+            self.column.draw(step=False)
 
     # The line.
 
