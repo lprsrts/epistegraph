@@ -89,9 +89,11 @@ class Desk:
                 search.end()
             return search
 
-    def grow(self, search: Search, node: int, need: Need, report: Report) -> None:
-        """Look for the passages that give what one phrase of a passage stands for."""
-        self._work_on(search, report, lambda worker: worker.look(search, [(node, need)]))
+    def grow(self, search: Search, some: Sequence[tuple[int, Need]], report: Report) -> None:
+        """Look for the passages that give what some phrases stand for, each with the position of
+        the passage that it stands in.
+        """
+        self._work_on(search, report, lambda worker: worker.look(search, some))
 
     def weigh(self, search: Search, node: int, text: str, report: Report) -> None:
         """Put passages beside what the person wrote about a passage or the question."""

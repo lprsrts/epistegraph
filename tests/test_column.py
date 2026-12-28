@@ -15,7 +15,7 @@ from epistegraph.screen import looks, tui
 from epistegraph.screen.column import Column, cut
 from epistegraph.screen.originals import _SIGN, Original
 from epistegraph.search import trail
-from epistegraph.search.backward import Beside, Node, Reasoning
+from epistegraph.search.backward import Beside, Link, Node, Reasoning
 from epistegraph.search.compute import Answer, Computation
 from epistegraph.search.tree import NEAR, TOP
 from epistegraph.sources.passage import Place
@@ -132,7 +132,7 @@ def test_a_question_is_one_step_and_the_person_grows_it(screen):
         assert "→ look for it" in below_line(screen)
         assert "Passage number1x says" not in shown(screen)
         await press("space")
-        assert "You have read what is here" in str(screen.line.placeholder)
+        assert "All read, 2 phrases are open" in str(screen.line.placeholder)
         await press("tab", "right", "right")
         assert "Passage number1x says" in shown(screen)
         assert "Passage number3x says" not in shown(screen)
@@ -867,5 +867,122 @@ def test_a_question_that_finds_its_own_passage_shows_what_is_new(screen):
         assert "“And why”" not in text
         await press("space")
         assert screen.column.texts.node(screen.column.way.here).place.page == 8
+
+    drive(screen, run)
+
+
+def one_step(app, rests, opened):
+    """A kept search in which only the phrases that lead to `opened` were looked for."""
+    search = search_of(1, "Why?", rests)
+    for node in search.nodes:
+        for need in node.needs:
+            if any(search.nodes[link.node].place.page not in opened for link in need.links):
+                need.links, need.looked = [], False
+    return keep(app, search)
+
+
+@pytest.fixture
+def lookups(screen, monkeypatch):
+    """Lets the test say when a phrase is found, and notes the phrases in their order."""
+    step, asked = threading.Semaphore(0), []
+
+    def grow(search, some, report):
+        asked.append(" + ".join(need.words for _, need in some))
+        report(search, "")
+        while not step.acquire(timeout=0.01):
+            report(search, "")  # it raises when the person stops it
+        for _, need in some:
+            page = int(need.words.split()[-1])
+            if page != 4:  # the sources do not have this one
+                place = Place(page, "s", 1)
+                search.nodes.append(Node(f"Text {page}.", f"Book, p. {page}", place))
+                need.links.append(Link(len(search.nodes) - 1, "Text"))
+            need.looked = True
+        report(search, "")
+
+    monkeypatch.setattr(screen.desk, "grow", grow)
+    return step, asked
+
+
+def test_the_phrases_that_wait_are_looked_for_together(screen, lookups):
+    step, asked = lookups
+    one_step(screen, {0: (1,), 1: (2, 3, 4), 2: (), 3: (), 4: ()}, {1})
+
+    async def run(press, pilot):
+        await press("right", "space")
+        for key in ("right", "down", "right", "down", "right", "right"):
+            await pilot.press(key)
+            await pilot.pause(0.05)
+        assert asked == ["term 2"]
+        assert "looked for already" in below_line(screen)
+        assert "waits for its turn" in shown(screen)
+        await pilot.pause(0.15)
+        assert "2 more wait" in screen.column.doing
+        step.release()
+        await pilot.pause(0.2)
+        assert asked == ["term 2", "term 3 + term 4"] and not screen.column.waiting
+        assert "Looking for 2 phrases" in screen.column.doing
+        assert "waits for its turn" not in shown(screen)
+        step.release()
+        await press("up")
+        assert "Text 3." in shown(screen)
+        await press("down")
+        assert "not in your sources" in shown(screen)
+
+    drive(screen, run)
+
+
+def test_escape_stops_the_phrases_that_wait_too(screen, lookups):
+    step, asked = lookups
+    one_step(screen, {0: (1,), 1: (2, 3), 2: (), 3: ()}, {1})
+
+    async def run(press, pilot):
+        await press("right", "space")
+        for key in ("right", "down", "right"):
+            await pilot.press(key)
+            await pilot.pause(0.05)
+        await press("escape")
+        assert asked == ["term 2"] and not screen.column.waiting
+        assert "not looked for yet" in shown(screen)
+        await pilot.pause(0.1)
+        assert screen.growth is None
+        step.release()
+        await press("right")  # and it can be looked for again
+        assert asked == ["term 2", "term 3"] and "Text 3." in shown(screen)
+
+    drive(screen, run)
+
+
+def test_at_the_end_a_key_leads_to_an_open_phrase(screen, lookups):
+    step, asked = lookups
+    one_step(screen, {0: (1, 2), 1: (), 2: (3, 5), 3: (), 5: ()}, {1, 2})
+
+    async def run(press, _):
+        await press("right", "space", "space", "space")
+        assert "2 phrases are open" in str(screen.line.placeholder)
+        assert "→ to an open phrase" in below_line(screen)
+        await press("right")
+        assert beside_bar(screen).startswith("Book, p. 2") and not asked
+        assert screen.column.way.chosen().words == "term 3"
+        assert "→ look for it" in below_line(screen)
+        step.release()
+        await press("right")
+        assert asked == ["term 3"] and "Text 3." in shown(screen)
+
+    drive(screen, run)
+
+
+def test_open_phrases_have_another_mark_than_those_that_lead_on(screen):
+    one_step(screen, {0: (1,), 1: (2, 3, 4), 2: (), 3: (), 4: ()}, {1, 2})
+
+    async def run(press, _):
+        await press("right", "space", "down")
+        column = screen.column
+        some = column.way.branches()
+        marks = dict(column._marks(some, column.way.chosen(), "at"))
+        look = column.look
+        assert marks["term 2"].color == look.link.color and marks["term 2"].underline
+        assert marks["term 4"].color == look.text.color and marks["term 4"].underline
+        assert look.link.color != look.text.color
 
     drive(screen, run)

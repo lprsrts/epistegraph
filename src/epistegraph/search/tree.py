@@ -443,6 +443,17 @@ class Tree:
 
     # Ways to a text.
 
+    def unlooked(self, key: int) -> list[tuple[int, Need]]:
+        """The phrases of a search that were not looked for yet, each with the passage it stands
+        in: those nearest to the question first.
+        """
+        some = self.searches.get(key)
+        return [
+            (node, need)
+            for node, need in (some.open() if some else ())
+            if need.words and not (need.looked or some.nodes[node].known)
+        ]
+
     def route(self, key: int, node: int = 0) -> list[Spot]:
         """The way from the top down to a passage of a search, or with 0 to its question. The
         searches above it have to be there already.

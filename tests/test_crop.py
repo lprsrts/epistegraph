@@ -328,6 +328,23 @@ def test_marked_words_get_their_colours_and_say_their_row(page):
     assert plain.crop(first).tobytes() == picture.crop(first).tobytes()
 
 
+def test_a_line_below_words_can_be_dotted(page):
+    def red(line):
+        marks = [["wave properties", "", "", line]]
+        png = crop.passage(page, 1, BOXES[:1], marks=marks, **FORM)[2]
+        picture = Image.open(io.BytesIO(base64.b64decode(png))).convert("RGBA")
+        row = [
+            [picture.getpixel((x, y)) == (255, 0, 0, 255) for x in range(picture.width)]
+            for y in range(picture.height)
+        ]
+        return max(row, key=sum)
+
+    solid, dotted = red("#ff0000"), red(".#ff0000")
+    assert solid.index(True) == dotted.index(True)
+    gaps = sum(one and not other for one, other in zip(dotted, dotted[1:], strict=False))
+    assert gaps > 5 and sum(solid) / 4 < sum(dotted) < sum(solid) / 2
+
+
 def test_words_over_two_lines_are_marked_on_both(page):
     signs = [(1, (0, 0, WIDE, HIGH), (0, 0))]
     ((one, other),) = crop.places(page, signs, ["show wave properties. The wavelength"])

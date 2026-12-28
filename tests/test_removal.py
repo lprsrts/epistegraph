@@ -208,7 +208,7 @@ def test_the_same_passage_is_not_found_again_for_the_phrase(tmp_path, library, m
     desk._ask = lambda prompt: (
         asked.append(prompt) or ('{"found": [[]]}' if "=== Phrase" in prompt else answer(prompt))
     )
-    desk.grow(search, 0, need, quiet)
+    desk.grow(search, [(0, need)], quiet)
     assert "(Book, p. 2)" in asked[0] and "(Book, p. 0)" not in asked[0]
     assert not need.links and need.looked
     desk.restore(gone)

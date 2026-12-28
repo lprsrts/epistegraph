@@ -2,11 +2,12 @@
 
 import math
 import re
+import threading
 from dataclasses import replace
 
 import pytest
 
-from epistegraph.models.reading import NoRoom, Unreadable
+from epistegraph.models.reading import NoRoom, Refused, Unreadable
 from epistegraph.search.backward import Need, Queue, Search, Searcher, _above, _around
 from epistegraph.sources.passage import Passage, Place
 
@@ -89,7 +90,7 @@ def test_an_answer_without_json_is_asked_for_once_more(model_of):
 def test_phrases_without_an_answer_are_asked_for_in_smaller_rounds(model_of):
     rests = {0: (1, 2, 3), 1: (4, 5, 6), 2: (7, 8, 9), 3: (10, 11, 12)}
     model = model_of(rests | dict.fromkeys(range(4, 13), ()))
-    model.unreadable = lambda call: call in (5, 6)  # the round with the phrases 4 to 9
+    model.unreadable = lambda call: call in (9, 10)  # the round with the phrases 4 to 9
     search = run(model)
     assert sorted(pages(search, search.path())) == list(range(13))
     assert search.note == ""
@@ -97,11 +98,11 @@ def test_phrases_without_an_answer_are_asked_for_in_smaller_rounds(model_of):
 
 def test_rounds_without_an_answer_end_the_search_and_keep_what_was_found(model_of):
     model = model_of(circle(40))
-    model.unreadable = lambda call: call > 6
+    model.unreadable = lambda call: call > 16
     search = run(model)
     assert len(pages(search, search.path())) == 10
     # Each asked twice: a round with 6 phrases, with 3 and with 1, and the round after it with 1.
-    assert len(model.prompts) == 6 + 4 * 2
+    assert len(model.prompts) == 16 + 4 * 2
     left = [need for _, need in search.open() if not need.looked]
     assert search.note == f"The model gave no answer for {len(left)} phrases."
 
@@ -216,8 +217,7 @@ def small(model, most):
 def test_a_model_with_little_room_finds_the_same(model_of):
     wide = model_of({0: tuple(range(1, 7))} | {i: () for i in range(1, 7)})
     everything = run(wide)
-    longest = max(wide.prompts, key=len)
-    assert "=== Phrase 2" in longest
+    longest = max((some for some in wide.prompts if "=== Phrase 2" in some), key=len)
     model = small(model_of(wide.rests), len(longest) - 1)
     search = run(model)
     assert pages(search, search.path()) == pages(everything, everything.path())
@@ -245,7 +245,7 @@ def test_a_choice_that_cannot_be_judged_does_not_lose_the_others(model_of):
 
     def ask(prompt):
         said = answer(prompt)
-        return "Hm." if "Judge each" in prompt and "Passage (Book, p. 2):" in prompt else said
+        return "Hm." if "Judge each choice" in prompt and "] (Book, p. 2)" in prompt else said
 
     model.ask = ask
     search = run(model)
@@ -379,8 +379,7 @@ def test_a_question_gets_further_passages_until_two_batches_bring_nothing(model_
 def test_a_passage_is_asked_about_until_nothing_new_is_named(model_of):
     """A model names one thing at a time, and stops each time."""
     model = model_of({0: (1, 2, 3), 1: (), 2: (), 3: ()})
-    choice, answer = model._choice, model._answer
-    model._choice = lambda i, at=0: choice(i, at) | {"needs": choice(i, at)["needs"][:1]}
+    answer = model._answer
 
     def answered(prompt):
         if "=== Text 1 " not in prompt:
@@ -388,9 +387,9 @@ def test_a_passage_is_asked_about_until_nothing_new_is_named(model_of):
         named = []
         for text in prompt.split("=== Text ")[1:]:
             page = int(re.search(r"\(Book, p\. (\d+)\)", text)[1])
-            had = text.split("Named already:")[1].split("\n")[0]
-            needs = [some for some in choice(page)["needs"] if some["words"] not in had]
-            named.append(needs[:1])
+            had = text.partition("Named already:")[2].split("\n")[0]
+            words = [f"term{n}x" for n in model.rests[page] if f"term{n}x" not in had]
+            named.append([{"words": some} for some in words[:1]])
         return {"named": named}
 
     model._answer = answered
@@ -431,7 +430,7 @@ def test_a_question_is_one_step_and_grows_where_the_person_asks(model_of):
     made.run(search)
     assert pages(search, search.path()) == [0] and not search.stopped
     assert [need.looked for _, need in search.open()] == [False, False]
-    assert made.calls == 2  # to judge the passages, and to check the choice
+    assert made.calls == 3  # to judge the passages, to name their phrases, and to check it all
     made.look(search, search.open()[:1])
     assert pages(search, search.path()) == [1, 0]
     assert [need.words for _, need in search.open()] == ["term2x", "term3x"]
@@ -441,10 +440,10 @@ def test_with_few_calls_the_phrases_come_before_further_passages(model_of):
     model = model_of({0: (1,), 1: (2,), 2: (3,), 3: ()})
     search = Search("Why?")
     made = searcher(model)
-    made._most = 8  # two for the question and for each phrase
+    made._most = 12  # three for the question and for each phrase
     made.run(search)
     assert pages(search, search.path()) == [3, 2, 1, 0]
-    assert not any("=== Text 1 " in prompt for prompt in model.prompts)
+    assert not any("Named already" in prompt for prompt in model.prompts)
 
 
 def test_a_phrase_that_the_limit_cut_off_is_not_said_to_be_missing(model_of):
@@ -464,24 +463,21 @@ def test_a_phrase_that_the_limit_cut_off_is_not_said_to_be_missing(model_of):
     assert not search.stopped
 
 
-def together(model, order, by):
+def together(model, order, gives):
     """The model finds these passages for the question at once, in this order, and says of the
     phrases which of the passages give them.
     """
     model.find = lambda *_: [model.passages[i] for i in sorted(model.passages)]
+    model.gives = {
+        at: [(n, f"it speaks of {quote}" if quote else "") for n, quote in some]
+        for at, some in gives.items()
+    }
     answer = model._answer
 
     def answered(prompt):
         if "Judge each of these" not in prompt:
             return answer(prompt)
         steps = [{**model._choice(page, page), "for": [0]} for page in order]
-        for step in steps:
-            for need in step["needs"]:
-                given = by.get((step["passage"], need["words"]), [])
-                need["by"] = [
-                    {"passage": n, "quote": f"it speaks of {quote}" if quote else ""}
-                    for n, quote in given
-                ]
         return {"steps": steps, "others": [], "open": []}
 
     model._answer = answered
@@ -501,7 +497,7 @@ def below(search, need):
 
 def test_a_passage_hangs_below_the_one_that_rests_on_it(model_of):
     model = model_of({0: (), 1: (0,), 2: ()})
-    together(model, (1, 2, 0), {(1, "term0x"): [(0, "nothing else")]})
+    together(model, (1, 2, 0), {(1, 0): [(0, "nothing else")]})
     search = one_step(model)
     assert below(search, search.nodes[0].needs[0]) == [1, 2]
     (need,) = search.nodes[1].needs
@@ -513,7 +509,7 @@ def test_a_passage_hangs_below_the_one_that_rests_on_it(model_of):
 
 def test_the_more_direct_one_stays_below_the_question_too(model_of):
     model = model_of({0: (), 1: (0,)})
-    together(model, (0, 1), {(1, "term0x"): [(0, "nothing else")]})
+    together(model, (0, 1), {(1, 0): [(0, "nothing else")]})
     search = one_step(model)
     assert below(search, search.nodes[0].needs[0]) == [0, 1]
     assert below(search, search.nodes[2].needs[0]) == [0]
@@ -521,7 +517,7 @@ def test_the_more_direct_one_stays_below_the_question_too(model_of):
 
 def test_passages_that_name_each_other_do_not_go_round_in_circles(model_of):
     model = model_of({0: (1,), 1: (0,)})
-    together(model, (0, 1), {(0, "term1x"): [(1, "term0x")], (1, "term0x"): [(0, "term1x")]})
+    together(model, (0, 1), {(0, 1): [(1, "term0x")], (1, 0): [(0, "term1x")]})
     search = one_step(model)
     assert below(search, search.nodes[0].needs[0]) == [0]
     assert pages(search, search.path()) == [1, 0]
@@ -529,7 +525,7 @@ def test_passages_that_name_each_other_do_not_go_round_in_circles(model_of):
 
 def test_a_passage_that_does_not_give_the_phrase_stays_beside_it(model_of):
     model = model_of({0: (), 1: (0,)})
-    together(model, (1, 0), {(1, "term0x"): [(0, "nothing else"), (7, "nothing else"), ("x", "")]})
+    together(model, (1, 0), {(1, 0): [(0, "nothing else"), (7, "nothing else"), ("x", "")]})
     answer = model._answer
 
     def answered(prompt):
@@ -548,7 +544,7 @@ def test_a_passage_that_does_not_give_the_phrase_stays_beside_it(model_of):
 @pytest.mark.parametrize("quote", ["", "what does not stand there"])
 def test_without_a_quote_of_its_own_there_is_no_link(model_of, quote):
     model = model_of({0: (), 1: (0,)})
-    together(model, (1, 0), {(1, "term0x"): [(0, quote)]})
+    together(model, (1, 0), {(1, 0): [(0, quote)]})
     search = one_step(model)
     assert below(search, search.nodes[0].needs[0]) == [1, 0]
     assert [need.looked for _, need in search.open()] == [False]
@@ -559,3 +555,103 @@ def test_the_check_sees_what_stands_around_the_phrase():
     shown = _around(text, "lemma of Zorn")
     assert "by the lemma of Zorn it ends" in shown and "… word" in shown and len(shown) < 540
     assert _around("short text", "text") == "<passage>\nshort text\n</passage>"
+
+
+def side_by_side(model, sign, many):
+    """Let the calls with this sign wait until so many are there at the same time."""
+    ask, all_there = model.ask, threading.Barrier(many, timeout=5)
+
+    def asked(prompt):
+        if sign in prompt:
+            all_there.wait()
+        return ask(prompt)
+
+    model.ask = asked
+
+
+def test_what_each_passage_rests_on_is_asked_at_the_same_time(model_of):
+    model = model_of({0: (3,), 1: (4,), 2: (5,)})
+    together(model, (0, 1, 2), {})
+    side_by_side(model, "What matters in it:", 3)
+    search = one_step(model)
+    assert [need.words for _, need in search.open()] == ["term3x", "term4x", "term5x"]
+    assert sum("Judge each choice" in prompt for prompt in model.prompts) == 1
+
+
+def test_a_passage_whose_phrases_are_not_named_comes_without_them(model_of):
+    model = model_of({0: (3,), 1: (4,)})
+    together(model, (0, 1), {})
+    ask = model.ask
+    model.ask = lambda prompt: "Hm." if "=== Text 1 (Book, p. 1)" in prompt else ask(prompt)
+    search = one_step(model)
+    assert below(search, search.nodes[0].needs[0]) == [0, 1]
+    assert [need.words for _, need in search.open()] == ["term3x"]
+    assert search.note == "The model did not say what 1 passage rests on."
+
+
+def test_a_provider_that_refuses_calls_at_once_gets_them_one_after_the_other(model_of):
+    model = model_of({0: (3,), 1: (4,), 2: (5,)})
+    together(model, (0, 1, 2), {})
+    ask, busy = model.ask, threading.Lock()
+    waited = threading.Event()
+
+    def asked(prompt):
+        if not busy.acquire(blocking=False):
+            waited.set()
+            raise Refused("asked too often")
+        try:
+            if "What matters in it:" in prompt:
+                waited.wait(1)
+            return ask(prompt)
+        finally:
+            busy.release()
+
+    model.ask = asked
+    search = one_step(model)
+    assert waited.is_set()
+    assert [need.words for _, need in search.open()] == ["term3x", "term4x", "term5x"]
+
+
+def test_phrases_are_looked_for_at_the_same_time(model_of):
+    model = model_of({0: (1, 2, 3), 1: (), 2: (), 3: ()})
+    search = one_step(model)
+    side_by_side(model, "=== Phrase 1", 3)
+    made = searcher(model)
+    made._most = None
+    made.look(search, search.open())
+    assert pages(search, search.path()) == [1, 2, 3, 0] and not search.open()
+
+
+def test_a_phrase_without_an_answer_stays_open_and_the_others_are_found(model_of):
+    model = model_of({0: (1, 2, 3), 1: (), 2: (), 3: ()})
+    search = one_step(model)
+    ask = model.ask
+    model.ask = lambda prompt: "Hm." if "=== Phrase 1: “term2x”" in prompt else ask(prompt)
+    made = searcher(model)
+    made._most = None
+    made.look(search, search.open())
+    assert [(need.words, need.looked) for _, need in search.open()] == [("term2x", False)]
+    assert pages(search, search.path()) == [1, 3, 0]
+    assert search.note == "The model gave no answer for 1 phrase."
+
+
+def test_the_passages_come_before_their_phrases(model_of):
+    model = model_of({0: (3,), 1: (4,)})
+    together(model, (0, 1), {})
+    ask, seen, kept = model.ask, threading.Event(), []
+
+    def asked(prompt):
+        if "What matters in it:" in prompt:
+            assert seen.wait(5)  # until the passages are kept
+        return ask(prompt)
+
+    def keep(search):
+        kept.append((len(search.nodes) - 1, sum(len(node.needs) for node in search.nodes[1:])))
+        if len(search.nodes) == 3:
+            seen.set()
+
+    model.ask = asked
+    made = searcher(model, keep)
+    made._most = None
+    made.run(Search("Why?"))
+    assert (2, 0) in kept and kept[-1] == (2, 2)

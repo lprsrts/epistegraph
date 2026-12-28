@@ -20,7 +20,8 @@ its last line is pale. When it is there but nobody can say where, the whole pass
 and when its letters are not in what would be cut out, there is no picture.
 
 With "marks", pieces of the passage each with three colours or "", the letters of a piece get the
-first one, the second lies behind them and the third is a line below them. The answer then ends with
+first one, the second lies behind them and the third is a line below them, which is dotted when its
+colour begins with ".". The answer then ends with
 the row of each piece, from 0 and with commas between, -1 for one that is not found, as in a scan.
 
 An object with "figure", the box of a figure, asks for it in the size of the text, with no more than
@@ -523,9 +524,14 @@ def passage(file, page, boxes, line, cell, columns, ink, quote="", marks=()):
                 ground.paste(255, edges)
             if below:
                 thick = max(round(0.7 * scale), 1)
-                under = [edges[0], edges[3], edges[2], edges[3] + thick]
-                back.paste(below, under)
-                ground.paste(255, under)
+                color, step = below.lstrip("."), 3 * thick
+                starts, long = [edges[0]], edges[2] - edges[0]
+                if below != color:  # dotted
+                    starts, long = range(edges[0], edges[2], step), thick
+                for start in starts:
+                    under = [start, edges[3], min(start + long, edges[2]), edges[3] + thick]
+                    back.paste(color, under)
+                    ground.paste(255, under)
         rows.append(first)
     # What lies behind the letters shines through where they are thin.
     seen = Image.composite(

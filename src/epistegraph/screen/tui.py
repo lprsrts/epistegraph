@@ -11,7 +11,7 @@ import subprocess
 import sys
 import threading
 import time
-from collections.abc import Callable, Hashable
+from collections.abc import Callable, Hashable, Sequence
 from dataclasses import dataclass, field, replace
 from functools import partial
 from pathlib import Path
@@ -30,7 +30,7 @@ from textual.widgets.selection_list import Selection
 
 from .. import config, system
 from ..models import jobs, manage, setup
-from ..search.backward import Search
+from ..search.backward import Need, Search
 from ..search.compute import Computation, Unreadable
 from ..search.desk import at_desk
 from ..search.removal import Part, Removed
@@ -135,7 +135,7 @@ class Growth:
 
     what: str
     number: int
-    at: Hashable = None
+    at: tuple[Hashable, ...] = ()
     search: Search | None = None
     can_stop: bool = True
     began: float = field(default_factory=time.monotonic)
@@ -284,9 +284,11 @@ class Tui(App[None]):
         self.job: Job | None = None  # the last work on the sources
         self.texts = Tree()
         self.growth: Growth | None = None
+        self._queue: list[Branch] = []  # the phrases that are looked for after it
         self._last: Search | None = None  # that work was done on
         self._mode = _ASK
         self._commanding = False  # the line has a command
+        self._ended_at: Spot | None = None  # where reading on came to its end
         self._own_at: Spot | None = None  # the text that the person writes a reasoning about
         self._sum: Computation | None = None  # the one that waits for the person to agree
         self._removed: list[tuple[Removed, str, list[Hashable]]] = []  # each with where it was
@@ -788,6 +790,8 @@ class Tui(App[None]):
         before, doing = self.column.doing, ""
         if self.growth:
             doing = self.growth.state()
+            if self._queue:
+                doing += f", {len(self._queue)} more wait{'s' * (len(self._queue) == 1)}"
         elif self.job and self.job.ended is None:
             last = self.job.lines[-1] if self.job.lines else ""
             doing = "  ".join(filter(None, (self.job.title, last)))
@@ -837,7 +841,7 @@ class Tui(App[None]):
         """Let the line be for a question, a reasoning or a computation. What is typed stays."""
         typed = self.typed
         self._mode = mode
-        self._own_at = self.column.way.here
+        self._own_at, self._ended_at = self.column.way.here, None
         invited = "What do you say yourself?" if mode == _REASON else ""
         self.query_one(Thought).placeholder = invited
         self._show_line()
@@ -938,7 +942,8 @@ class Tui(App[None]):
             case "left":
                 column.back()
             case "right":
-                self._enter()
+                if not (self._is_at_end() and self._to_open()):
+                    self._enter()
             case "space":
                 self._read_on()
             case "home":
@@ -955,10 +960,16 @@ class Tui(App[None]):
             self.column.enter()
         elif branch.need is None:
             self.say("Your sources have no passage that speaks to this.")
-        elif self.growth:
-            self.say(_BUSY)
+        elif self.growth is None:
+            self._look_for([branch])
+        elif branch.key in self.growth.at or branch.key in self.column.waiting:
+            self.say("This is looked for already. Esc stops it.")
+        elif self.growth.can_stop:
+            self._wait_for([*self._queue, branch])
+            self.column.refresh_texts()
+            self._tell_line()
         else:
-            self._look_for(branch)
+            self.say(_BUSY)
 
     def _read_on(self) -> None:
         way = self.column.way
@@ -973,21 +984,43 @@ class Tui(App[None]):
         if not self.typed:
             self._set_mode(_REASON)
             end = "You have read it all. What do you say yourself?"
-            if self._is_open(way.spots[way.question].search):
-                end = "You have read what is here. What do you say yourself?"
+            self._ended_at = way.here
+            if many := len(self._unlooked()):
+                left = "1 phrase is open" if many == 1 else f"{many} phrases are open"
+                end = f"All read, {left}. What do you say yourself?"
             self.query_one(Thought).placeholder = end
+            self._tell_line()
 
-    def _is_open(self, number: int) -> bool:
-        """Whether phrases of this search were not looked for yet."""
-        search = self.texts.searches.get(number)
-        return search is not None and any(
-            not (need.looked or search.nodes[node].known) for node, need in search.open()
-        )
+    def _unlooked(self) -> list[tuple[int, Need]]:
+        """The phrases below the question that were not looked for yet."""
+        way = self.column.way
+        if way.question is None:
+            return []
+        return self.texts.unlooked(way.spots[way.question].search)
+
+    def _is_at_end(self) -> bool:
+        """Whether reading on has just ended here."""
+        return self._mode == _REASON and self._ended_at == self.column.way.here
+
+    def _to_open(self) -> bool:
+        """Go to the first phrase that was not looked for yet. Return whether there is one."""
+        way = self.column.way
+        for node, need in self._unlooked():
+            spots = self.texts.route(way.spots[way.question].search, node)
+            for one in self.texts.branches(spots[-1]):
+                if one.need is need:
+                    self.column.go(spots)
+                    way.pick(one)
+                    self._set_mode(_ASK)
+                    self.column.draw()
+                    self.on_column_moved()
+                    return True
+        return False
 
     def _waits(self) -> bool:
         """Whether all that is there is read, and the search that the text is in finds more."""
         way = self.column.way
-        is_growing = self.growth is not None and self.growth.at in way.spots
+        is_growing = self.growth is not None and any(at in way.spots for at in self.growth.at)
         return is_growing and not self.column.more and way.next() is None
 
     def on_column_scrolled(self) -> None:
@@ -1320,6 +1353,9 @@ class Tui(App[None]):
         way, chosen = self.column.way, self.column.way.chosen()
         if self._mode == _REASON:
             keys = [("Tab", "ask a question instead", "turn")]
+            if self._is_at_end() and self._unlooked():
+                keys = [("→", "to an open phrase", "steer('right')"), *keys]
+                return [*keys, ("?", "keys", "help_keys")]
             does = "look for it" if chosen and chosen.is_gap else "read again"
             keys += [("→", does, "steer('right')")] if chosen else []
             return [*keys, ("?", "keys", "help_keys")]
@@ -1332,7 +1368,9 @@ class Tui(App[None]):
             keys.append(("↑↓", "scroll", ""))
         if way.question is not None and len(way.spots) - 1 - way.question > 2:
             keys.append(("Home", "to the question", "steer('home')"))
-        if chosen and chosen.is_gap and chosen.need and not self.growth:
+        is_free = self.growth is None or self.growth.can_stop
+        is_asked = chosen and chosen.key in (*self.column.growing, *self.column.waiting)
+        if chosen and chosen.is_gap and chosen.need and is_free and not is_asked:
             keys.append(("→", "look for it", "steer('right')"))
         elif chosen and chosen.to and (way.here == TOP or chosen.to.kind != "passage"):
             keys.append(("→", "open", "steer('right')"))
@@ -1466,7 +1504,7 @@ class Tui(App[None]):
             elif not why and not search.found:
                 self.say("Your sources have no passage that speaks to this question.")
 
-        self._grow("Finding passages", spot, work, came, ended)
+        self._grow("Finding passages", (spot,), work, came, ended)
 
     def _reason(self, text: str) -> None:
         if len(text) < _LEAST:
@@ -1489,24 +1527,31 @@ class Tui(App[None]):
 
         self._grow(
             "Putting your sources beside it",
-            spot,
+            (spot,),
             lambda report: self.desk.weigh(search, above.at, text, report),
             ended=ended,
             search=search,
         )
 
-    def _look_for(self, branch: Branch) -> None:
-        search = self.texts.searches[branch.search]
-        before = len(branch.need.links)
+    def _look_for(self, some: Sequence[Branch]) -> None:
+        """Look for some phrases of a search at the same time."""
+        search = self.texts.searches[some[0].search]
+        before = [len(one.need.links) for one in some]
 
         def ended(why: str) -> None:
-            if not why and len(branch.need.links) == before:
+            pairs = zip(some, before, strict=True)
+            if not why and all(len(one.need.links) == had for one, had in pairs):
                 self.say("Not found in your sources.")
 
+        what = "Looking once more"
+        if len(some) > 1:
+            what = f"Looking for {len(some)} phrases"
+        elif some[0].words:
+            what = f"Looking for “{cut(some[0].words, 24)}”"
         self._grow(
-            f"Looking for “{cut(branch.words, 24)}”" if branch.words else "Looking once more",
-            branch.key,
-            lambda report: self.desk.grow(search, branch.node, branch.need, report),
+            what,
+            tuple(one.key for one in some),
+            lambda report: self.desk.grow(search, [(one.node, one.need) for one in some], report),
             ended=ended,
             search=search,
         )
@@ -1524,7 +1569,7 @@ class Tui(App[None]):
     def _grow(
         self,
         what: str,
-        at: Hashable,
+        at: tuple[Hashable, ...],
         work: Callable[[Callable], None],
         came: Callable[[Search], None] = lambda _: None,
         ended: Callable[[str], None] = lambda _: None,
@@ -1573,21 +1618,46 @@ class Tui(App[None]):
         self._show_originals()
 
     def _end_growth(self, why: str = "") -> None:
-        ended, self.growth, self.column.growing = self._ended, None, None
+        ended, self.growth, self.column.growing = self._ended, None, ()
         ended(why)
         self._tick()
         self._grown()
         if why:
             self.say(why)
+        self._look_for_next()
+
+    def _wait_for(self, some: list[Branch]) -> None:
+        self._queue, self.column.waiting = some, [one.key for one in some]
+
+    def _look_for_next(self) -> None:
+        """Look for the phrases that wait, all those of one search at the same time, unless they
+        were found in the meantime.
+        """
+        while self._queue and self.growth is None:
+            number = self._queue[0].search
+            here = [one for one in self._queue if one.search == number]
+            self._wait_for([one for one in self._queue if one.search != number])
+            search = self.texts.searches.get(number)
+            needs = [need for node in search.nodes for need in node.needs] if search else []
+            open_ones = [
+                one
+                for one in here
+                if not one.need.links and any(need is one.need for need in needs)
+            ]
+            if open_ones:
+                self._look_for(open_ones)
 
     def _stop_growth(self) -> None:
         self._work += 1
         if search := self.growth.search:
             search.end()
+        self._wait_for([])
         self._end_growth("Stopped. What was found is kept.")
 
     def _failed(self, line: str, number: int | None) -> None:
         if number is not None and self.growth:
+            if self.growth.at:
+                self._wait_for([])  # they would fail in the same way
             self._end_growth(line)
         self.say(line)
 

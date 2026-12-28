@@ -20,17 +20,18 @@ import time
 from collections import Counter
 from collections.abc import Callable, Collection, Iterable, Iterator, Sequence
 from dataclasses import dataclass, field
+from functools import partial
 from itertools import islice
 from typing import Any
 
-from ..models.reading import NoRoom, Unreadable
+from ..models.reading import NoRoom, Refused, Unreadable
 from ..sources.figures import Figure
 from ..sources.libraries import Library
 from ..sources.passage import Passage, Place
 from .compute import Computation
 
 _PIECE = 8  # letters that a quote has more than
-_AT_ONCE = 6  # phrases that are looked up in one round
+_AT_ONCE = 6  # phrases that are looked up in one round, and calls that run side by side
 _FAILED = 2  # rounds after each other without an answer that can be read end a search
 _EMPTY = 2  # batches after each other without a new passage, after which the sources have no more
 _FOR_QUESTION = 20  # passages that the model sees at once
@@ -66,19 +67,15 @@ everything on which that what it says for the question rests, and which it does 
       the sense that it has in this passage. It is only used to search.
     "other": the same in German when "search" is in English, else in English."""
 
-_PASSAGE = (
-    """\
+_BY = """
+    "by": those of the numbered passages that give this thing: that define, state, prove, derive or
+      measure it in the sense that it has in this text. [] when none of them does. For each its
+      number as "passage", and as "quote" the piece of it that gives this very thing, copied."""
+
+_PASSAGE = """\
   "quote": the piece of the passage that matters here, without what does not belong to it.
   "role": what the quote is, one of definition, assumption, statement, proof, explanation,
-    evidence, example.
-  "needs": """
-    + _NEEDS
-    + """
-    "by": those passages here that give this thing: that define, state, prove, derive or measure it
-      in the sense that it has in this passage. [] when none of them does. For each its number as
-      "passage", and as "quote" the piece of it that gives this very thing, copied. It is often
-      another piece than the one that matters for the question."""
-)
+    evidence, example."""
 
 _CHOOSE = (
     _RULES
@@ -101,11 +98,12 @@ only shares words with the question does not fit.
     + """
 - "others": the numbers of all passages that do not fit, so that each passage is in one of the two.
 - "open": pieces of the question that no passage speaks to, here or before. For each:
-  "words": copied from the question. "search" and "other": as above.
-JSON only: {{"steps": [{{"passage": 0, "for": [0], "quote": "...", "role": "statement",
-"needs": [{{"words": "...", "search": "...", "other": "...",
-"by": [{{"passage": 2, "quote": "..."}}]}}]}}], "others": [1],
-"open": []}}"""
+  "words": copied from the question.
+  "search": one sentence that says what is looked for, as a textbook or a paper would state it. It
+    is only used to search.
+  "other": the same in German when "search" is in English, else in English.
+JSON only: {{"steps": [{{"passage": 0, "for": [0], "quote": "...", "role": "statement"}}],
+"others": [1], "open": []}}"""
 )
 
 _FIND = (
@@ -131,7 +129,7 @@ equation, a theorem or a section, that very one fits. Of a proof the passage fit
     + """
 - "others": one list for each phrase, in order, with the numbers of all its passages that do not
   fit, so that each passage is in one of the two.
-JSON only: {{"found": [[{{"passage": 0, "quote": "...", "role": "definition", "needs": []}}],
+JSON only: {{"found": [[{{"passage": 0, "quote": "...", "role": "definition"}}],
 []], "others": [[1], [0]]}}"""
 )
 
@@ -142,20 +140,27 @@ Somebody follows what passages rest on, back to the foundations. They came to th
 question: {goal}
 
 {texts}
-
+{passages}
 - "named": one list for each text, in order. In it stands """
     + _NEEDS
-    + """
+    + """{by}
   Leave out what is named already.
-JSON only, one list for each text: {{"named": [[{{"words": "...", "search": "...",
-"other": "..."}}], []]}}"""
+{form}"""
 )
+_NAMES = """\
+JSON only, one list for each text: {"named": [[{"words": "...", "search": "...",
+"other": "..."}], []]}"""
+_NAMES_BY = """\
+JSON only, one list for each text: {"named": [[{"words": "...", "search": "...",
+"other": "...", "by": [{"passage": 2, "quote": "..."}]}], []]}"""
 
 _CHECK = (
     _RULES
     + """
 They work on this question: {goal}
 Somebody chose passages for them. Judge each choice strictly, as an expert of the field.
+
+{passages}
 
 {links}
 
@@ -165,15 +170,13 @@ quote is the piece of the passage that does so. A choice does not hold when its 
 something else, also when another piece of the passage would fit. It must be the same object in the
 same sense, under assumptions that fit. It may rest on further results itself. The hint only helps
 to understand the phrase; the passage need not say all that it says.
-{next}It does not hold when it only mentions the thing, is about a different object with a similar
-name, or gives a special case where the general one is needed and does not say so.
+For the question itself a choice also holds when the passage shows where the asked thing is done and
+names what does it, such as a line of a program that calls the function, or a step of a proof that
+applies the lemma: that is looked up next. A choice does not hold when its passage only mentions the
+thing, is about a different object with a similar name, or gives a special case where the general
+one is needed and does not say so.
 {form}"""
 )
-_NEXT = """\
-Where a choice has "Looked up next", those things are found for the reader too. Then it also holds
-when the passage shows where the asked thing is done and the named thing is what does it, such as a
-line of a program that calls the function, or a step of a proof that applies the lemma.
-"""
 _HOLDS = 'JSON only, one entry for each choice, in order: {"holds": [true, false]}'
 _HOLD = 'JSON only, for the one choice: {"holds": [true]} or {"holds": [false]}'
 
@@ -588,9 +591,11 @@ class Queue:
                 yield passage
 
 
-type Choice = tuple[int, Need, tuple[Passage, str, str, list[Need]]]
-"""A passage that the model chose, with its quote, its role and what it needs, and for what: a
-phrase of the passage at this position of the search."""
+type Chosen = tuple[Passage, str, str]
+"""A passage that the model chose, with its quote and its role."""
+
+type Choice = tuple[int, Need, Chosen]
+"""A chosen passage and for what: a phrase of the passage at this position of the search."""
 
 type Asked = tuple[int, Need, Queue, list[Passage]]
 """A phrase, where it stands, and the passages for it: all, and those that the model sees now."""
@@ -634,6 +639,7 @@ class Searcher:
         self._ask, self._find, self._around, self._known = ask, find, around, known
         self._report, self._keep = report, keep
         self._lock = threading.Lock()
+        self._side_by_side = True  # until the provider refuses several calls at once
         self.calls = 0
         self._search: Search | None = None
         # What is left for later: passages whose phrases are not complete, phrases that have some
@@ -741,7 +747,7 @@ class Searcher:
             if not waiting:
                 return True
             try:
-                self._look(search, waiting[: self._at_once])
+                missed |= {id(need) for need in self._look(search, waiting[: self._at_once])[1]}
                 failed = 0
             except NoRoom as error:  # one phrase alone was too much
                 search.note = " ".join(filter(None, (search.note, str(error))))
@@ -863,13 +869,22 @@ class Searcher:
         """
 
         def work() -> None:
-            self._look(search, waiting)
+            rest, many = list(waiting), 0
+            while rest:
+                asked, missed = self._look(search, rest[: self._at_once])
+                rest, many = rest[asked:], many + len(missed)
+            if many:
+                said = f"The model gave no answer for {_many(many, 'phrase')}."
+                search.note = " ".join(filter(None, (search.note, said)))
             if self._most == math.inf:
                 self._deepen(search)
 
         self._limited(search, work)
 
-    def _look(self, search: Search, waiting: Sequence[tuple[int, Need]]) -> None:
+    def _look(self, search: Search, waiting: Sequence[tuple[int, Need]]) -> tuple[int, list[Need]]:
+        """Look for the passages of some phrases. Return how many of them the model was asked
+        about, fewer when it has no answer for all together, and for which it gave none.
+        """
         self.begin(search, f"Following {_many(len(waiting), 'phrase')}")
         asked: list[Asked] = []
         for node, need in waiting:
@@ -883,15 +898,18 @@ class Searcher:
         self.begin(search, "Choosing the passages that give them")
         while True:
             try:
-                choices = self._choose_for(search, asked)
+                answered, choices = self._answers(search, asked)
                 break
             except Unreadable as error:
-                if len(asked) == 1:
+                if len(asked) == 1 or self._most is None:
                     raise
                 half = len(asked) // 2  # the others wait for the next round
                 if not isinstance(error, NoRoom):
                     self._at_once = half
                 asked = asked[:half]
+        many, there = len(asked), {id(need) for _, need, _, _ in answered}
+        missed = [need for _, need, _, _ in asked if id(need) not in there]
+        asked = answered
         before = [len(need.links) for _, need, _, _ in asked]
         self._connect(search, choices)
         found = []
@@ -906,6 +924,7 @@ class Searcher:
         for _, need, _, _ in asked:  # only now, since a limit can end it before
             need.looked = True
         self._keep(search)
+        return many, missed
 
     def _look_further(self, search: Search, again: list[Asked], is_first: bool = False) -> None:
         """Show the model the next passages for each phrase, until they bring nothing new. The first
@@ -918,9 +937,10 @@ class Searcher:
             if not (asked := [some for some in asked if some[3]]):
                 continue
             self.begin(search, f"Judging further passages for {_many(len(asked), 'phrase')}")
-            before = [len(need.links) for _, need, _, _ in asked]
             try:
-                self._connect(search, self._choose_for(search, asked))
+                asked, choices = self._answers(search, asked)
+                before = [len(need.links) for _, need, _, _ in asked]
+                self._connect(search, choices)
             except Unreadable as error:  # what was found before is there
                 _log.info("further passages without an answer: %s", error)
                 if len(asked) > 1:
@@ -984,7 +1004,126 @@ class Searcher:
             ]
 
         texts = "\n\n".join(told(n, search.nodes[node]) for n, node in enumerate(nodes, 1))
-        return self._model(_REST.format(goal=search.goal, texts=texts), read)
+        prompt = _REST.format(goal=search.goal, texts=texts, passages="", by="", form=_NAMES)
+        return self._model(prompt, read)
+
+    def _needs_of(
+        self, search: Search, found: Sequence[Chosen], meanwhile: Callable[[], None]
+    ) -> dict[Place, list[Need]]:
+        """Ask what the chosen passages rest on, and which of them give that. Some calls share the
+        passages and run side by side, `meanwhile` something else is done. With a number of
+        allowed calls it is one call.
+        """
+        passages = [some[0] for some in found]
+
+        def named(some: Sequence[Chosen]) -> list[list[Need]]:
+            def made(share: float) -> str:
+                texts = "\n\n".join(
+                    f"=== Text {number} ({passage.title}):\n"
+                    f"{_fenced(passage.text, int(_SHOWN * share))}\nWhat matters in it: “{quote}”"
+                    for number, (passage, quote, *_) in enumerate(some, 1)
+                )
+                others = f"\nThe numbered passages:\n{_shown(passages, share)}\n"
+                has_others = len(passages) > 1
+                return _REST.format(
+                    goal=search.goal,
+                    texts=texts,
+                    passages=others if has_others else "",
+                    by=_BY if has_others else "",
+                    form=_NAMES_BY if has_others else _NAMES,
+                )
+
+            def read(data: dict[str, Any]) -> list[list[Need]]:
+                lists = list(data["named"])
+                if len(lists) != len(some):
+                    raise ValueError("not one list for each text")
+                return [
+                    _needs(said, passage.text, passages)
+                    for (passage, *_), said in zip(some, lists, strict=True)
+                ]
+
+            return self._fitted(made, read)
+
+        many = 1 if self._is_counted else min(len(found), _AT_ONCE)
+        groups = [found[i::many] for i in range(many)]
+        needs: dict[Place, list[Need]] = {}
+        missed = 0
+        answers = self._together([partial(named, group) for group in groups], meanwhile)
+        for group, lists in zip(groups, answers, strict=True):
+            if isinstance(lists, Exception):  # then they come without phrases
+                _log.info("what passages rest on without an answer: %s", lists)
+                missed += len(group) * isinstance(lists, Unreadable)
+                continue
+            needs |= {some[0].place: said for some, said in zip(group, lists, strict=True)}
+        if missed:
+            verb = "rests" if missed == 1 else "rest"
+            said = f"The model did not say what {_many(missed, 'passage')} {verb} on."
+            search.note = " ".join(filter(None, (search.note, said)))
+        search.tell(_many(sum(map(len, needs.values())), "phrase"))
+        return needs
+
+    @property
+    def _is_counted(self) -> bool:
+        """Whether the person allows a number of calls, so that one call should do much."""
+        return self._most not in (None, math.inf)
+
+    def _together[T](
+        self, works: Sequence[Callable[[], T]], meanwhile: Callable[[], None] = lambda: None
+    ) -> list[T | Unreadable | AtLimit]:
+        """Do some work side by side, and return what each gave, or why it gave nothing. This
+        thread does `meanwhile`.
+
+        A provider can refuse several calls at once. Then those come one after the other, here and
+        from then on. Raises Refused when it refuses them so, too.
+        """
+        done: list[Any] = [None] * len(works)
+
+        def do(i: int) -> None:
+            try:
+                done[i] = works[i]()
+            except Exception as error:
+                done[i] = error
+
+        threads: list[threading.Thread] = []
+        if self._side_by_side and not self._is_counted:
+            # They do not keep the program from ending, as those of an executor do.
+            threads = [
+                threading.Thread(target=do, args=(i,), daemon=True) for i in range(len(works))
+            ]
+        for thread in threads:
+            thread.start()
+        try:
+            meanwhile()
+        except Refused:
+            if not threads:
+                raise
+            self._side_by_side = False
+        for thread in threads:
+            thread.join()
+        if threads and not self._side_by_side:
+            meanwhile()
+        if any(isinstance(some, Refused) for some in done):
+            self._side_by_side = False
+        for i, some in enumerate(done):
+            if not threads or isinstance(some, Refused):
+                do(i)
+            if isinstance(done[i], Exception) and not isinstance(done[i], (Unreadable, AtLimit)):
+                raise done[i]
+        return done
+
+    def _answers(self, search: Search, asked: Sequence[Asked]) -> tuple[list[Asked], list[Choice]]:
+        """Let the model judge the passages of some phrases. Return the phrases for which it gave
+        an answer, and the choices. Without a number of allowed calls each phrase has a call of its
+        own, side by side. Raises Unreadable when there is no answer at all.
+        """
+        if self._most is not None or len(asked) == 1:
+            return list(asked), self._choose_for(search, asked)
+        each = self._together([partial(self._choose_for, search, [some]) for some in asked])
+        pairs = list(zip(asked, each, strict=True))
+        there = [(some, said) for some, said in pairs if not isinstance(said, Exception)]
+        if not there:
+            raise each[0]
+        return [some for some, _ in there], [choice for _, said in there for choice in said]
 
     def _choose_for(self, search: Search, asked: Sequence[Asked]) -> list[Choice]:
         """Let the model judge the passages of some phrases, and return the choices."""
@@ -1020,9 +1159,7 @@ class Searcher:
         search.tell(f"{len(choices)} fit")
         return choices
 
-    def _chosen(
-        self, said: object, passages: Sequence[Passage]
-    ) -> list[tuple[Passage, str, str, list[Need]]]:
+    def _chosen(self, said: object, passages: Sequence[Passage]) -> list[Chosen]:
         """Return what the model chose, without what cannot be found again in its passage."""
         chosen = []
         for some in said if isinstance(said, list) else ():
@@ -1033,8 +1170,7 @@ class Searcher:
             if (piece := piece_of(quote, passage.text)) and len(_letters(piece)) > _PIECE:
                 role = str(some.get("role"))
                 role = role if role in ROLES else ""
-                needs = _needs(some.get("needs"), passage.text, passages)
-                chosen.append((passage, piece, role, needs))
+                chosen.append((passage, piece, role))
         return chosen
 
     def _connect(self, search: Search, choices: Sequence[Choice]) -> None:
@@ -1044,24 +1180,46 @@ class Searcher:
         below the phrase that needs it. It also stays where it was found when it is the more
         direct one of the two.
         """
+        if not choices:
+            return
         had = {id(need): {link.node for link in need.links} for _, need, _ in choices}
-        self._put(search, choices)
-        at = {node.place: i for i, node in enumerate(search.nodes) if i}
         found = {some[0].place: some for _, _, some in choices}
+
+        def check() -> None:
+            self.begin(search, "Checking the choices")
+            holds = self._holds(search, choices)
+            for choice, good in zip(choices, holds, strict=True):
+                if good:
+                    self._put(search, *choice)
+            search.tell(f"{sum(holds)} of {len(holds)} hold")
+            self._keep(search)
+            self.begin(search, "Reading what they rest on")
+
+        needs = self._needs_of(search, list(found.values()), check)
+        at = {node.place: i for i, node in enumerate(search.nodes) if i}
         inner: list[Choice] = []
-        for place, some in found.items():
+        for place, some in needs.items():
             if place not in at:
                 continue
-            for need in some[3]:
-                if there := _same(search.nodes[at[place]], need):
-                    for by, quote in need.by:
-                        if by in found and by != place:
-                            passage, _, role, needs = found[by]
-                            inner.append((at[place], there, (passage, quote, role, needs)))
-        try:
-            self._put(search, inner)
-        except Unreadable as error:  # then they stand beside each other
-            _log.info("passages below each other without an answer: %s", error)
+            _add(search.nodes[at[place]], some)
+            for need in some:
+                there = _same(search.nodes[at[place]], need)
+                for by, quote in need.by if there else ():
+                    if by in found and by != place:
+                        passage, _, role = found[by]
+                        inner.append((at[place], there, (passage, quote, role)))
+        self._keep(search)
+        if inner:
+            self.begin(search, "Checking which of them give that")
+            try:
+                holds = self._holds(search, inner)
+            except Unreadable as error:  # then they stand beside each other
+                _log.info("passages below each other without an answer: %s", error)
+                holds = [False] * len(inner)
+            for choice, good in zip(inner, holds, strict=True):
+                if good:
+                    self._put(search, *choice)
+            search.tell(f"{sum(holds)} of {len(holds)} hold")
         for _, need, _ in inner:
             need.looked = need.looked or bool(need.links)
         for need in {id(need): need for _, need, _ in choices}.values():
@@ -1074,17 +1232,24 @@ class Searcher:
             } - had[id(need)]
             need.links = [link for link in need.links if link.node not in below]
 
-    def _put(self, search: Search, choices: Sequence[Choice]) -> None:
-        """Have the choices judged, and put those that hold into the graph."""
-        if not choices:
-            return
-        self.begin(search, "Checking the choices")
+    def _put(self, search: Search, node: int, need: Need, some: Chosen) -> None:
+        """Put a passage into the graph, below the phrase that it gives."""
+        passage, quote, role = some
+        if any(search.nodes[i].place == passage.place for i in _above(search, node)):
+            return  # it would rest on itself
+        many = len(search.nodes)
+        position = search.put(passage, role, self._known)
+        if position == many:
+            self._new.append(position)
+        if all(link.node != position for link in need.links):
+            need.links.append(Link(position, quote))
 
-        def wanted(node: int, need: Need, needs: list[Need]) -> str:
+    def _holds(self, search: Search, choices: Sequence[Choice]) -> list[bool]:
+        """Have the choices judged. Raises Unreadable when the model could judge none."""
+
+        def wanted(node: int, need: Need) -> str:
             if not need.words:
-                named = "; ".join(f"“{some.words}”: {some.search}" for some in needs)
-                named = f"\nLooked up next: {named}" if named else ""
-                return f"Looked for: what the question turns on{named}"
+                return "Looked for: what the question turns on"
             where = (
                 "the question"
                 if node == 0
@@ -1094,24 +1259,22 @@ class Searcher:
 
         failed: list[Unreadable] = []  # one for each choice that the model could not judge
 
-        def judged(
-            some: Sequence[Choice],
-        ) -> list[bool]:
+        def judged(some: Sequence[Choice]) -> list[bool]:
+            passages = _once([passage for _, _, (passage, *_) in some])
+            numbers = {passage.place: i for i, passage in enumerate(passages)}
+
             def made(share: float) -> str:
                 listed = "\n\n".join(
-                    f"Choice {number}. {wanted(node, need, needs)}\n"
-                    f"Passage ({passage.title}):\n{_fenced(passage.text, int(_SHOWN * share))}\n"
-                    f"Quote: {quote}"
-                    for number, (node, need, (passage, quote, _, needs)) in enumerate(some, 1)
+                    f"Choice {number}. {wanted(node, need)}\n"
+                    f"Passage: [{numbers[passage.place]}]\nQuote: {quote}"
+                    for number, (node, need, (passage, quote, _)) in enumerate(some, 1)
                 )
-                return _CHECK.format(
-                    goal=search.goal,
-                    links=listed,
-                    next=_NEXT
-                    if any(needs and not need.words for _, need, (*_, needs) in some)
-                    else "",
-                    form=_HOLDS if len(some) > 1 else _HOLD,
+                shown = "\n\n".join(
+                    f"[{i}] ({passage.title})\n{_fenced(passage.text, int(_SHOWN * share))}"
+                    for i, passage in enumerate(passages)
                 )
+                form = _HOLDS if len(some) > 1 else _HOLD
+                return _CHECK.format(goal=search.goal, passages=shown, links=listed, form=form)
 
             def read(data: dict[str, Any]) -> list[bool]:
                 holds = [it is True for it in data["holds"]]
@@ -1131,19 +1294,7 @@ class Searcher:
         holds = judged(choices)
         if len(failed) == len(choices):
             raise failed[0]
-        for (node, need, (passage, quote, role, needs)), good in zip(choices, holds, strict=True):
-            if not good:
-                continue
-            if any(search.nodes[i].place == passage.place for i in _above(search, node)):
-                continue  # it would rest on itself
-            many = len(search.nodes)
-            position = search.put(passage, role, self._known)
-            if position == many:
-                self._new.append(position)
-            _add(search.nodes[position], needs)
-            if all(link.node != position for link in need.links):
-                need.links.append(Link(position, quote))
-        search.tell(f"{sum(holds)} of {len(holds)} hold")
+        return holds
 
     def weigh(self, search: Search, node: int, text: str) -> Reasoning:
         """Put passages beside what the person wrote. Whether it is right is not said."""

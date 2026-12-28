@@ -18,7 +18,7 @@ _LINE = 11.5  # points of a page that become one line of the terminal
 type Cutting = tuple[int, int, str, tuple[int, ...]]
 
 # A piece of a passage, with the colours of its letters, of what lies behind them and of a line
-# below them, each as "#rrggbb" or "".
+# below them, each as "#rrggbb" or "". A line that begins with "." is dotted, such as ".#rrggbb".
 type Mark = tuple[str, str, str, str]
 
 # A figure: its number, the most columns and rows that it may take, and whether it is pale.

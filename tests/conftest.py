@@ -47,13 +47,16 @@ class Model:
 
     `rests` says which numbers each passage rests on. `term7x` in a text stands for passage 7, which
     `find` gives for it and the model then chooses. A choice of one of `rejects` does not hold, and
-    `unreadable` says for which calls, counted from 1, no JSON comes back.
+    `unreadable` says for which calls, counted from 1, no JSON comes back. `gives` has, for a
+    passage and a number that it rests on, the passages found with it that give that, each with a
+    quote.
     """
 
     def __init__(self, rests: dict[int, tuple[int, ...]]) -> None:
         self.rests = rests
         self.rejects: set[int] = set()
         self.unreadable = lambda call: False
+        self.gives: dict[tuple[int, int], list[tuple[object, str]]] = {}
         self.prompts: list[str] = []
         self.looked: list[int] = []  # the phrases that the model was asked about
         self.passages = {
@@ -65,9 +68,24 @@ class Model:
         return f"Passage number{i}x says something, and it speaks of {named} at some length."
 
     def _choice(self, i: int, at: int = 0) -> dict:
-        needs = [{"words": f"term{n}x", "search": f"what term{n}x is"} for n in self.rests[i]]
-        quote = f"Passage number{i}x says"
-        return {"passage": at, "quote": quote, "role": "statement", "needs": needs}
+        return {"passage": at, "quote": f"Passage number{i}x says", "role": "statement"}
+
+    def _names(self, prompt: str) -> list[list[dict]]:
+        """What the chosen passages rest on, and which of the others give it, as `gives` says."""
+        texts, _, others = prompt.partition("The numbered passages:")
+        listed = re.findall(r"^\[(\d+)\] \(Book, p\. (\d+)\)", others, re.M)
+        at = {int(page): int(number) for number, page in listed}
+        named = []
+        for page in map(int, re.findall(r"^=== Text \d+ \(Book, p\. (\d+)\)", texts, re.M)):
+            named.append([])
+            for n in self.rests[page]:
+                given = [
+                    {"passage": at.get(some, some), "quote": quote}
+                    for some, quote in self.gives.get((page, n), ())
+                ]
+                words = {"words": f"term{n}x", "search": f"what term{n}x is"}
+                named[-1].append({**words, "by": given})
+        return named
 
     def find(self, search, asked, wanted):
         texts = " ".join([*asked, *(some for some, _ in wanted)])
@@ -92,8 +110,11 @@ class Model:
             steps = [{**self._choice(int(first)), "for": [0]}]
             return {"steps": steps, "others": list(range(1, len(others) + 1)), "open": []}
         if "Judge each choice" in prompt:
-            chosen = re.findall(r"^Passage \(Book, p\. (\d+)\):", prompt, re.M)
-            return {"holds": [int(some) not in self.rejects for some in chosen]}
+            page = dict(re.findall(r"^\[(\d+)\] \(Book, p\. (\d+)\)", prompt, re.M))
+            chosen = re.findall(r"^Passage: \[(\d+)\]", prompt, re.M)
+            return {"holds": [int(page[some]) not in self.rejects for some in chosen]}
+        if "What matters in it:" in prompt:
+            return {"named": self._names(prompt)}
         if "=== Text 1 " in prompt:
             return {"named": [[] for _ in re.findall(r"^=== Text \d+ ", prompt, re.M)]}
         if "Their own reasoning:" in prompt:

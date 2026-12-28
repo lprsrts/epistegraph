@@ -87,9 +87,9 @@ class Hit:
 
 
 class Column(Widget):
-    """`texts` is the tree, and `way` where the person is in it. `growing` is the key of the branch,
-    or the text, that work is done on. `heading` stands above the top of the tree, and `doing` says
-    in the corner what goes on.
+    """`texts` is the tree, and `way` where the person is in it. `growing` are the keys of the
+    branches, or the text, that work is done on. `heading` stands above the top of the tree, and
+    `doing` says in the corner what goes on.
 
     `wants` are the pictures that the last drawing had use for, those that are seen first, and
     `ahead` those that a next step can need.
@@ -106,7 +106,8 @@ class Column(Widget):
     def __init__(self, tree: Tree, reader: Reader) -> None:
         super().__init__()
         self.texts, self.reader, self.way = tree, reader, Way(tree)
-        self.growing: Hashable = None
+        self.growing: tuple[Hashable, ...] = ()
+        self.waiting: list[Hashable] = []  # the branches that are looked for after it
         self.heading, self.doing = Text(), ""
         self.overview: Overview | None = None
         self.help: list[tuple[str, str]] = []
@@ -166,7 +167,7 @@ class Column(Widget):
     def spin(self) -> None:
         """Turn the sign of what grows."""
         self._count += 1
-        if self.growing is not None or self.doing:
+        if self.growing or self.doing:
             self.draw(step=False)
 
     def refresh_texts(self) -> None:
@@ -181,7 +182,7 @@ class Column(Widget):
         """
         if not self.size.width:
             return
-        if self.growing is not None:
+        if self.growing:
             self._cache.clear()
         if step:
             self._as_text.clear()
@@ -430,7 +431,7 @@ class Column(Widget):
                 style = {"question": look.question, "reasoning": look.own}.get(spot.kind, look.text)
                 said = reader.words(self.texts.text(spot), room - 2, marks, style, pale)
                 sign = _SIGNS[spot.kind]
-                if self.growing == spot:
+                if spot in self.growing:
                     sign = spinner(self._count)
                 rows = [
                     [Segment("  " if n else f"{sign} ", style), *row]
@@ -481,7 +482,9 @@ class Column(Widget):
     ) -> list[tuple[str, Style]]:
         look, marks = self.look, []
         for one in self._words(some, chosen, mode):
-            style = (look.gap if one.is_gap and one.looked else look.link) + Style(underline=True)
+            # Words that lead nowhere yet have the colour of the text.
+            style = look.link if not one.is_gap else look.gap if one.looked else look.text
+            style += Style(underline=True)
             if chosen and one.words == chosen.words:
                 style = look.came if mode == "up" else look.mark
                 style += Style(underline=False, meta={CHOSEN: True, BRIGHT: True})
@@ -508,8 +511,10 @@ class Column(Widget):
                     on, back = ("ink", "came") if mode == "up" else ("on", "mark")
                     marks.append((one.words, inks[on], inks[back], ""))
                 else:
-                    ink = inks["gap" if one.is_gap and one.looked else "link"]
-                    marks.append((one.words, ink, "", ink))
+                    ink = inks["link" if not one.is_gap else "gap" if one.looked else "soft"]
+                    is_open = one.is_gap and not one.looked
+                    line = f".{ink}" if is_open else ink
+                    marks.append((one.words, "" if is_open else ink, "", line))
         ink = inks["ink" if mode == "at" else "soft"]
         return Wanted(node.place, self.room, "", ink, tuple(marks))
 
@@ -569,7 +574,7 @@ class Column(Widget):
         """What a line says of the text that it leads to."""
         if branch.beyond:
             asked = Spot("question", branch.search)
-            looks = "looking" if self.growing == asked else "nothing found"
+            looks = "looking" if asked in self.growing else "nothing found"
             more = any(one.above for one in self.texts.branches(asked))
             return f"{looks} beyond {self._stands_at(branch.beyond)}{', which rests on:' * more}"
         if branch.words:
@@ -594,13 +599,15 @@ class Column(Widget):
         if not branch.above:
             return ""
         if branch.is_gap:
+            if branch.key in self.waiting:
+                return "waits for its turn"
             return "not found" if branch.looked else "not looked for yet"
         return f"→ {self._stands_at(branch.to, Spot('passage', branch.search, branch.node))}"
 
     def sign(self, branch: Branch) -> tuple[str, Style]:
         """The sign before a line, and its colour."""
         look = self.look
-        if self.growing is not None and self.growing in (branch.key, branch.to):
+        if branch.key in self.growing or branch.to in self.growing:
             return spinner(self._count), look.question
         if branch.is_gap:
             return "○", look.gap if branch.looked else look.soft
@@ -659,10 +666,12 @@ class Column(Widget):
         """What stands below words that lead to no other text, or back up to one."""
         look = self.look
         if branch.is_gap:
-            if self.growing is not None and self.growing == branch.key:
+            if branch.key in self.growing:
                 return Text(f"{spinner(self._count)} looking", look.question)
             if branch.beyond or branch.above:
                 return None  # its line says it
+            if branch.key in self.waiting:
+                return Text("○ waits for its turn", look.question)
             if branch.looked:
                 return Text("○ not in your sources", look.gap)
             return Text("○ not looked for yet", look.soft)
