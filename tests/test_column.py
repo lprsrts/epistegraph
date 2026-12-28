@@ -986,3 +986,25 @@ def test_open_phrases_have_another_mark_than_those_that_lead_on(screen):
         assert look.link.color != look.text.color
 
     drive(screen, run)
+
+
+def test_the_commands_are_a_short_list_that_explains_the_marked_one(screen):
+    async def run(press, pilot):
+        await press("/")
+        choices = screen.query_one("#choices")
+
+        def said():
+            return [str(option.prompt).split() for option in choices.options]
+
+        assert choices.size.height == tui._QUIET < len(said())
+        assert not screen.query_one("#title").display and not screen.query_one("#hint").display
+        assert [n for n, words in enumerate(said()) if len(words) > 1] == [0]
+        await press("down", "down")
+        assert [n for n, words in enumerate(said()) if len(words) > 1] == [2]
+        await press(*"theme")
+        assert said()[0][:2] == ["/theme", "change"]
+        assert choices.region.x == screen.column.left
+        await press("enter")  # what it opens says what it asks
+        assert screen.query_one("#title").display and screen.query_one("#hint").display
+
+    drive(screen, run)

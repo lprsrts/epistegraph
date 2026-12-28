@@ -93,6 +93,7 @@ class Commands:
             lambda command: command.run(),
             [Choice(some, f"/{some.name}", some.about) for some in self.every],
             always=True,
+            quiet=True,
         )
 
     def named(self, name: str) -> Command | None:

@@ -48,6 +48,7 @@ from .reader import Reader
 
 _ASK, _REASON, _COMPUTE = "Ask", "Reason", "Compute"  # what the line is for
 _BUSY = "Something is growing already. Esc stops it."
+_QUIET = 7  # rows of a list of names
 _COMING = "Passages are still being found."
 _LEAST = 15  # letters of a reasoning, so that there is something to compare
 _AT_ONCE = 6  # pictures that are made ahead at a time, so that a step does not wait for them
@@ -211,7 +212,7 @@ class Tui(App[None]):
     ENABLE_COMMAND_PALETTE = False
     CSS = """
     #foot { height: auto; border-top: solid $line; }
-    #picker { height: auto; border: round $line; padding: 0 1; }
+    #picker { height: auto; margin-bottom: 1; }
     #picker OptionList, #picker SelectionList, #picker Files {
         border: none; padding: 0; background: transparent;
         text-wrap: nowrap; text-overflow: ellipsis; scrollbar-size-vertical: 1;
@@ -288,6 +289,8 @@ class Tui(App[None]):
         self._last: Search | None = None  # that work was done on
         self._mode = _ASK
         self._commanding = False  # the line has a command
+        self._is_quiet = False  # the list has only names
+        self._explained: int | None = None  # the name in it that is explained
         self._ended_at: Spot | None = None  # where reading on came to its end
         self._own_at: Spot | None = None  # the text that the person writes a reasoning about
         self._sum: Computation | None = None  # the one that waits for the person to agree
@@ -556,15 +559,19 @@ class Tui(App[None]):
             if not picker.secret:
                 own = Choice(_Typed(typed.strip()), f"Use “{typed.strip()}”")
                 self._shown.insert(0 if picker.start else len(self._shown), own)
-        # The border, the padding and the scrollbar take 6, and a box to tick 4 more.
-        room = max(self._width - (10 if ticking else 6), 20)
+        # The scrollbar takes 2, and a box to tick 4 more.
+        beside = self.column.left + self.column.right
+        room = max(self._width - beside - (6 if ticking else 2), 20)
         most = max(min(int(self._height * 0.4), self._height - 19), 3)  # what is around it takes 19
-        self._lines = laid_out(self._shown, room, len(self._shown) if ticking else most)
+        if picker.quiet:
+            most = min(most, _QUIET)
+        in_all = len(self._shown) if ticking else 0 if picker.quiet else most
+        self._lines = laid_out(self._shown, room, in_all)
         # Textual counts every row of a list for what is around it, also those that are hidden.
         rows = min(sum(len(line.rows) for line in self._lines), most)
         choices.styles.height = ticks.styles.height = rows
         self.query_one(Files).styles.height = most
-        lines = [self._line(some, typed) for some in self._lines]
+        lines = [self._line(some, typed, picker.quiet) for some in self._lines]
         if ticking:
             at = ticks.highlighted
             ticks.clear_options()
@@ -577,11 +584,28 @@ class Tui(App[None]):
             choices.clear_options()
             choices.add_options(lines)
             choices.highlighted = min(at, len(lines) - 1) if lines else None
+        self._explained, self._is_quiet = None, picker.quiet
+        self._explain()
+        for name in ("#title", "#hint"):
+            self.query_one(name).display = not picker.quiet
         self.query_one("#title", Static).update(picker.title)
         self.query_one("#hint", Static).update(self._hint(picker))
         self._show_whole()
 
-    def _line(self, line: Line, typed: str) -> Content:
+    def _explain(self) -> None:
+        """In a quiet list, say what the marked name does, and nothing of the others."""
+        choices, typed = self.query_one("#choices", OptionList), self.query_one(Composer).value
+        now = choices.highlighted
+        if not self._is_quiet or now is None or now >= len(self._lines):
+            return
+        for at in {self._explained, now} - {None}:
+            line = self._line(self._lines[at], typed.partition(" ")[0], at != now, at == now)
+            choices.replace_option_prompt_at_index(at, line)
+        self._explained = now
+
+    def _line(
+        self, line: Line, typed: str, is_name: bool = False, is_marked: bool = False
+    ) -> Content:
         rows = []
         for title, detail in line.rows:
             shown = Content(title)
@@ -589,6 +613,11 @@ class Tui(App[None]):
                 shown = Matcher(
                     typed.strip().removeprefix("/"), match_style="bold underline"
                 ).highlight(title)
+            if is_name:
+                rows.append(shown.stylize_before("$soft"))
+                continue
+            if is_marked:
+                shown = shown.stylize_before("bold $key")
             rows.append(Content.assemble(shown, "  ", (detail, "$soft")) if detail else shown)
         return Content("\n").join(rows)
 
@@ -740,6 +769,8 @@ class Tui(App[None]):
             self.show_bar()
 
     def on_option_list_option_highlighted(self, event: OptionList.OptionHighlighted) -> None:
+        if event.option_list.id == "choices":
+            self._explain()
         self._show_whole()
         if self._picker and self._picker.seen and event.option_index < len(self._shown):
             self._picker.seen(self._shown[event.option_index].value)
@@ -1966,7 +1997,7 @@ class Tui(App[None]):
 
     def _fit(self) -> None:
         """Set everything for the new size."""
-        for name in ("#write", "#state", "#line"):
+        for name in ("#picker", "#write", "#state", "#line"):
             right = 2 if name == "#line" else self.column.right  # the keys can need more room
             self.query_one(name).styles.padding = (0, right, 0, self.column.left)
         self.reader.formulas.clear()

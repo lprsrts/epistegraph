@@ -34,7 +34,8 @@ class Picker:
     choices are looked up, and `none` when there are none. `back` opens what Escape goes back to.
     With `always` something is shown for every typed text. `seen` gets the value of each choice that
     the person comes past, and None when the picker closes. `drop` removes the marked choice, and
-    `renew` reads the choices again after that.
+    `renew` reads the choices again after that. A `quiet` one is a short list of names, without a
+    title and a hint, and explains only the marked one.
     """
 
     title: str
@@ -52,6 +53,7 @@ class Picker:
     seen: Callable[[Any], None] | None = None
     drop: Callable[[Any], None] | None = None
     renew: Callable[[], Sequence[Choice]] | None = None
+    quiet: bool = False
 
     def shown(self, text: str) -> list[Choice]:
         """Return the choices for what is typed. An unchanged `start` leaves out none."""
