@@ -23,6 +23,7 @@ CREATE TABLE IF NOT EXISTS need(id INTEGER PRIMARY KEY AUTOINCREMENT, search INT
                                 n INTEGER, words TEXT, search_for TEXT, other TEXT, looked INTEGER);
 CREATE TABLE IF NOT EXISTS link(need INTEGER, node INTEGER, n INTEGER, quote TEXT,
                                 PRIMARY KEY(need, node));
+CREATE TABLE IF NOT EXISTS refused(need INTEGER, node INTEGER, PRIMARY KEY(need, node));
 CREATE TABLE IF NOT EXISTS known_node(person TEXT, node INTEGER, at TEXT,
                                       PRIMARY KEY(person, node));
 CREATE TABLE IF NOT EXISTS reasoning(id INTEGER PRIMARY KEY AUTOINCREMENT, person TEXT,
@@ -41,8 +42,8 @@ class Store:
     """The SQLite file with what a person did: searches, libraries, reasoning and computations.
 
     `db` is the open connection. One file belongs to one map, because it names passages by their
-    place there. `search/trail.py` and `sources/libraries.py` read and write the tables. A file of
-    an earlier version has more tables, which are left as they are.
+    place there. `search/trail.py`, `search/removal.py` and `sources/libraries.py` read and write
+    the tables. A file of an earlier version has more tables, which are left as they are.
     """
 
     def __init__(self, path: str | PathLike[str], map: str) -> None:

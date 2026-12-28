@@ -747,6 +747,20 @@ class Column(Widget):
                 self.way.choose(self.way.here, row.branch)
         self._moved()
 
+    def marks(self) -> tuple:
+        """Where the person is, in a form that outlasts `Tree.renew`."""
+        return self.way.marks(), self.overview.marks() if self.overview else None
+
+    def follow(self, marks: tuple) -> None:
+        """Stay there after `Tree.renew`."""
+        way, overview = marks
+        self.way.follow(way)
+        if self.overview and overview:
+            self.overview.follow(overview)
+        self._cache.clear()
+        self._lost.clear()
+        self._moved()
+
     # What the person does.
 
     def _moved(self) -> None:

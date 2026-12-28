@@ -577,3 +577,140 @@ def test_a_step_never_moves_what_is_read(screen, size):
                 assert len(column.way.spots) - 1 - question <= NEAR + len(spots)
 
     drive(screen, run, size)
+
+
+def texts_in(app):
+    """What the store has, without the passages, which always stay."""
+    with Store(app.state_file, "map") as store:
+        names = ("search", "need", "link", "reasoning", "refused")
+        return [sorted(store.db.execute(f"SELECT * FROM {name}"), key=repr) for name in names]
+
+
+def test_a_passage_is_removed_and_comes_back(screen):
+    keep(screen, search_of(1, "What is term 1?", {0: (1, 2), 1: (3,), 2: (), 3: ()}))
+    before = texts_in(screen)
+
+    async def run(press, _):
+        await press("right", "right", "right")
+        assert "Text 3 on" in beside_bar(screen)
+        await press("ctrl+d")
+        assert "Text 1 on" in beside_bar(screen) and "not looked for yet" in shown(screen)
+        assert "Removed Book, p. 3. Ctrl+Z brings it back." in below_line(screen)
+        await press("ctrl+d")
+        assert "? What is term 1?" in beside_bar(screen)
+        assert texts_in(screen) != before
+        await press("ctrl+z", "ctrl+z")
+        assert "Text 3 on" in beside_bar(screen)
+        assert "Book, p. 3 is back." in below_line(screen)
+        assert texts_in(screen) == before
+        await press("ctrl+z")
+        assert "Nothing was removed" in below_line(screen)
+
+    drive(screen, run)
+
+
+def test_a_question_is_removed_with_the_next_one_chosen(screen):
+    for n in range(12):
+        keep(screen, search_of(1, f"Question {n}?", {0: (1,), 1: ()}))
+
+    async def run(press, _):
+        await press("down", "down", "ctrl+d")  # from 11, the newest, to 9
+        assert "Removed “Question 9?”." in below_line(screen)
+        assert "Question 9?" not in shown(screen)
+        assert screen.texts.text(screen.column.way.chosen().to) == "Question 8?"
+        await press("ctrl+z")
+        assert "? Question 9?" in beside_bar(screen)
+
+    drive(screen, run)
+
+
+def test_the_own_words_are_only_removed_after_a_yes(screen):
+    search = search_of(1, "What is term 1?", {0: (1,), 1: ()})
+    search.reasonings = [Reasoning(1, "I think it is so.", beside=[Beside("so")])]
+    keep(screen, search)
+    before = texts_in(screen)
+
+    async def run(press, _):
+        await press("right", "right", "ctrl+d")
+        assert "Remove Book, p. 1 with 1 reasoning below it?" in str(
+            screen.query_one("#title").render()
+        )
+        await press("enter")
+        assert texts_in(screen) == before and "Text 1 on" in beside_bar(screen)
+        await press("ctrl+d", "escape")
+        assert texts_in(screen) == before
+        await press("ctrl+d", "down", "enter")
+        assert "? What is term 1?" in beside_bar(screen)
+        await press("ctrl+z")
+        assert texts_in(screen) == before and "Text 1 on" in beside_bar(screen)
+
+    drive(screen, run)
+
+
+def test_the_whole_tree_and_the_list_of_questions_remove_too(screen):
+    keep(screen, search_of(1, "What is term 1?", {0: (1, 2), 1: (), 2: ()}))
+    keep(screen, search_of(1, "Another one?", {0: (1,), 1: ()}))
+
+    async def run(press, _):
+        await press("ctrl+t", *"Text 2")
+        assert "“term 2”" in shown(screen)
+        await press("ctrl+d")
+        assert "“term 2”" not in shown(screen)
+        assert "Removed Book, p. 2." in below_line(screen)
+        assert screen.typed == "Text 2"
+        await press("ctrl+z", "escape", "ctrl+o", "down", "ctrl+d")
+        assert [some.title for some in screen._shown] == ["Another one?"]
+        assert "Removed “What is term 1?”" in str(screen.query_one("#state").render())
+        await press("ctrl+z")
+        assert [some.title for some in screen._shown] == ["Another one?", "What is term 1?"]
+
+    drive(screen, run)
+
+
+def test_the_keys_still_change_what_is_typed(screen):
+    keep(screen, search_of(1, "What is term 1?", {0: (1,), 1: ()}))
+    before = texts_in(screen)
+
+    async def run(press, _):
+        await press("right", *"why", "home", "ctrl+d")
+        assert screen.typed == "hy"
+        await press("escape", "tab", *"my words", "home", "ctrl+d")
+        assert screen.typed == "y words"
+        await press("ctrl+z")
+        assert screen.typed.endswith("y words") and texts_in(screen) == before
+
+    drive(screen, run)
+
+
+@pytest.mark.parametrize("seed", range(2))
+def test_removing_with_any_keys_keeps_the_way_whole(screen, seed):
+    dice = random.Random(seed)
+    for n in range(4):
+        rests = {0: (1, 2), 1: (3, 4), 2: (4,), 3: (5,), 4: (1,), 5: ()}
+        search = search_of(1, f"Question {n}?", rests, {3: ["a gap"]})
+        search.reasonings = [
+            Reasoning(1, "It is so.", beside=[Beside("so", 5, "Text")], untouched=[2])
+        ]
+        keep(screen, search)
+    before = texts_in(screen)
+
+    async def run(press, _):
+        moves = ["right"] * 3 + ["left", "up", "down", "space", "ctrl+t", "ctrl+z"]
+        for _ in range(45):
+            key = dice.choice([*moves, "ctrl+d", "ctrl+d"])
+            await press(key)
+            if screen._picker:
+                await press("down", "enter")
+            way = screen.column.way
+            for above, below in zip(way.spots, way.spots[1:], strict=False):
+                names = [
+                    screen.texts.name(one.to) for one in screen.texts.branches(above) if one.to
+                ]
+                assert screen.texts.name(below) in names
+        while screen._removed:
+            if screen.is_typing:
+                await press("escape")
+            await press("ctrl+z")
+        assert texts_in(screen) == before
+
+    drive(screen, run)

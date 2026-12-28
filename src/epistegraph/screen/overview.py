@@ -49,6 +49,31 @@ class Overview:
             min(self.at, max(len(rows) - 1, 0)),
         )
 
+    def marks(self) -> tuple[list, list | None]:
+        """Which lines are unfolded and which is chosen, in a form that outlasts `Tree.renew`."""
+        mark, row = self._tree.mark, self.chosen
+        return [mark(spot) for spot in self._open], [mark(s) for s in row.spots] if row else None
+
+    def follow(self, marks: tuple[list, list | None]) -> None:
+        """Take the lines anew after `Tree.renew`. When the chosen one went, the next one is."""
+        unfolded, chosen = marks
+        self._open = {spot for mark in unfolded if (spot := self._tree.find(mark))}
+        self._rows = None
+        self.at = min(self.at, max(len(self.rows()) - 1, 0))
+        if chosen:
+            self.go(self._tree.walk(chosen), len(chosen))
+
+    def go(self, spots: list[Spot], long: int) -> None:
+        """Choose the line at the end of a way, if that is still `long` texts long."""
+        if len(spots) == long:
+            fits = [
+                n
+                for n, row in enumerate(self.rows())
+                if row.spots == tuple(spots) and not _is_gap(row)
+            ]
+            if fits and self.at not in fits:
+                self.at = fits[0]
+
     def find(self, typed: str) -> None:
         if typed != self._typed:
             self._typed, self._rows, self.at = typed, None, 0

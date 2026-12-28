@@ -245,7 +245,8 @@ class Need:
     `words` is the piece of the passage, or of the question, that names it, and "" for the question
     as a whole. `search` and `other` say it for the search in two languages. They come from the
     model and are never shown.
-    `looked`: it was looked for, so without links the sources do not have it.
+    `looked`: it was looked for, so without links the sources do not have it. `refused` are the
+    passages that the person removed from it, which do not come back.
     """
 
     words: str
@@ -254,6 +255,7 @@ class Need:
     links: list[Link] = field(default_factory=list)
     looked: bool = False
     id: int | None = None
+    refused: list[Place] = field(default_factory=list)
 
     @property
     def sentence(self) -> Sentence:
@@ -299,7 +301,7 @@ class Reasoning:
 
     `untouched` are the passages of the search that the text does not use. The passages are nodes
     of the search like all others, so the person can go on from each: ask about it, or write about
-    it, and get further passages beside that, to any depth.
+    it, and get further passages beside that, to any depth. `id` is its number in the store.
     """
 
     node: int
@@ -307,6 +309,7 @@ class Reasoning:
     at: str = ""
     beside: list[Beside] = field(default_factory=list)
     untouched: list[int] = field(default_factory=list)
+    id: int | None = None
 
 
 @dataclass(slots=True)
@@ -657,9 +660,12 @@ class Searcher:
         near = []
         for node, need in waiting:
             place = search.nodes[node].place
-            found = self._find(search, (), [need.sentence], _FOR_PHRASE + 1)
-            found = [some for some in found if some.place != place][:_FOR_PHRASE]
-            near.append(_once([*(self._around(place, need.words) if place else ()), *found]))
+            out = {place, *need.refused}
+            found = self._find(search, (), [need.sentence], _FOR_PHRASE + len(out))
+            found = [some for some in found if some.place not in out][:_FOR_PHRASE]
+            around = self._around(place, need.words) if place else ()
+            around = [some for some in around if some.place not in need.refused]
+            near.append(_once([*around, *found]))
         search.tell(", ".join(f"“{need.words}”" for _, need in waiting))
         self.begin(search, "Choosing the passages that give them")
 

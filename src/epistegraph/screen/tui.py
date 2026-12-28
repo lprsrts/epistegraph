@@ -33,6 +33,7 @@ from ..models import jobs, manage, setup
 from ..search.backward import Search
 from ..search.compute import Computation, Unreadable
 from ..search.desk import at_desk
+from ..search.removal import Part, Removed
 from ..search.tree import TOP, Branch, Spot, Tree
 from ..sources import sending
 from ..sources.passage import Place
@@ -49,6 +50,7 @@ _ASK, _REASON, _COMPUTE = "Ask", "Reason", "Compute"  # what the line is for
 _BUSY = "Something is growing already. Esc stops it."
 _LEAST = 15  # letters of a reasoning, so that there is something to compare
 _AT_ONCE = 6  # pictures that are made ahead at a time, so that a step does not wait for them
+_LOOSE = 5  # computations outside a question that the top shows
 _PROGRAM = """
 import sys
 from epistegraph.cli import main
@@ -134,6 +136,7 @@ class Growth:
     number: int
     at: Hashable = None
     search: Search | None = None
+    can_stop: bool = True
     began: float = field(default_factory=time.monotonic)
 
     def state(self) -> str:
@@ -249,6 +252,8 @@ class Tui(App[None]):
         Binding("ctrl+t", "overview", "", priority=True),
         Binding("ctrl+k", "know", "", priority=True),
         Binding("ctrl+r", "reason", "", priority=True),
+        Binding("ctrl+d", "remove", "", priority=True),
+        Binding("ctrl+z", "bring_back", "", priority=True),
         Binding("ctrl+q", "leave", "", priority=True),
         # Sent by the terminal, not by a person.
         Binding(looks.DARK_KEY, "daylight(False)", "", priority=True),
@@ -273,6 +278,7 @@ class Tui(App[None]):
         self._mode = _ASK
         self._own_at: Spot | None = None  # the text that the person writes a reasoning about
         self._sum: Computation | None = None  # the one that waits for the person to agree
+        self._removed: list[tuple[Removed, str, list[Hashable]]] = []  # each with where it was
         self._loading: set[int] = set()  # the searches that are read from the store
         self._then = ""  # the key that waits for them
         self._needs: tuple[list[Key], list[Key]] = [], []  # the pictures for the screen, and ahead
@@ -353,7 +359,10 @@ class Tui(App[None]):
             self.dress(self.settings.theme)
 
     def _open_desk(self) -> None:
+        before = self.settings.state
         self.settings = self.reader.settings = config.read()
+        if self.settings.state != before:
+            self._removed.clear()  # it was in another store
         self._at_desk = at_desk(self.settings, self._person)
         self.desk = self._at_desk.__enter__()
         if self.settings.has_library:
@@ -590,6 +599,8 @@ class Tui(App[None]):
                 f" {spent:.0f} s" if spent > 3 else ""
             )
         back = "Escape goes back" if picker.back else "Escape closes"
+        if picker.drop and self._shown:
+            back = f"Ctrl+D removes · {back}"
         if picker.files:
             return f"Space opens a folder · Enter takes it · type to give the path · {back}"
         if picker.ticks is not None:
@@ -1002,7 +1013,7 @@ class Tui(App[None]):
 
     def action_stop_all(self) -> None:
         """Stop what grows, or else the work on the sources."""
-        if self.growth:
+        if self.growth and self.growth.can_stop:
             self._stop_growth()
         elif self.job and self.job.ended is None:
             self.job.stop()
@@ -1028,7 +1039,7 @@ class Tui(App[None]):
             self._drop_sum()
             self._set_mode(_ASK)
             self.say("")
-        elif self.growth:
+        elif self.growth and self.growth.can_stop:
             self._stop_growth()
         else:
             self.say("")
@@ -1078,6 +1089,159 @@ class Tui(App[None]):
             self.column.refresh_texts()
             self._tell_line()
 
+    # What the person removes.
+
+    def action_remove(self) -> None:
+        """Remove the text that is read, or the marked one of the questions or the whole tree."""
+        picker, column = self._picker, self.column
+        if picker is not None or (self.typed and not column.overview):
+            choices = self._list()
+            if picker is None or picker.drop is None:
+                if not (picker and picker.files):
+                    self.line.action_delete_right()
+            elif self._shown and choices.highlighted is not None:
+                picker.drop(self._shown[choices.highlighted].value)
+            return
+        if column.help:
+            return
+        if column.overview:
+            row = column.overview.chosen
+            spots, branch = (list(row.spots), row.branch) if row else ([TOP], None)
+        elif column.way.here == TOP:
+            branch = column.way.chosen()
+            spots = [TOP, branch.to] if branch else [TOP]
+        else:
+            spots, branch = column.way.spots, column.way.led()
+        if branch is None or branch.is_gap:
+            self.say("There is nothing here to remove.")
+        elif self.growth:
+            self.say(_BUSY)
+        elif branch.to.kind == "computation" and self.texts.computation(branch.to) is self._sum:
+            self._drop_sum()  # it is not kept yet
+            self._set_mode(_ASK)
+        else:
+            part = self.texts.part(spots[-2], branch)
+            self._remove(part, self._called(branch.to), [self.texts.mark(some) for some in spots])
+
+    def remove_question(self, number: int) -> None:
+        """Remove a question of the list of all."""
+        if self.growth:
+            self.say(_BUSY)
+            return
+        texts, spot = self.texts, Spot("question", self.texts.key(number))
+        way = [TOP, spot] if spot.search in texts.roots else []
+        if spot.search in texts.searches:
+            way = texts.route(spot.search)
+        self._remove(Part("question", number), self._called(spot), [*map(texts.mark, way)])
+
+    def _called(self, spot: Spot) -> str:
+        """How a text is called when it goes and comes back."""
+        said = self.texts.title(spot)
+        return said or f"“{cut(' '.join(self.texts.text(spot).split()), 40)}”"
+
+    def _remove(self, part: Part, name: str, marks: list[Hashable]) -> None:
+        """Remove something at once, or ask first when the person's own words would go with it."""
+
+        def run() -> None:
+            gone = self.desk.remove(part)
+            self._removed.append((gone, name, marks))
+            said = f"Removed {name}{gone.with_it}. Ctrl+Z brings it back."
+            self._renew(gone, said)
+
+        def look() -> None:
+            would = self.desk.remove(part, only_look=True)
+            if not would.reasonings:
+                run()
+                return
+            before, draft = self._picker, self._draft
+
+            def back() -> None:
+                if before:
+                    self.pick(before)
+                self._draft = draft
+
+            def done(yes: bool) -> None:
+                back()
+                if yes:
+                    run()
+
+            choices = [
+                Choice(False, "No", "leave it as it is"),
+                Choice(True, "Yes", "Ctrl+Z brings it back"),
+            ]
+            self.pick(Picker(f"Remove {name}{would.with_it}?", done, choices, back=back))
+
+        self._guarded(look)
+
+    def action_bring_back(self) -> None:
+        """Bring back what was removed last, or undo what was typed last."""
+        if self._picker is None and self.typed and isinstance(self.line, Thought):
+            self.line.undo()
+            return
+        if self._picker is not None and self._picker.renew is None:
+            return
+        if self.growth:
+            self.say(_BUSY)
+            return
+        if not self._removed:
+            self.say("Nothing was removed since you started.")
+            return
+        gone, name, marks = self._removed[-1]
+
+        def run() -> None:
+            self.desk.restore(gone)
+            self._removed.pop()
+            self._renew(gone, f"{name} is back.", marks)
+
+        self._guarded(run)
+
+    def _renew(self, changed: Removed, said: str, to: list[Hashable] | None = None) -> None:
+        """Read again what was removed from, or brought back to, and show it. `to` leads to a text
+        that came back.
+        """
+        texts = self.texts
+        wanted = [some for some in changed.touched if texts.key(some) in texts.searches]
+        self._work += 1
+        growth = self.growth = Growth("One moment", self._work, can_stop=False)
+
+        def failed(_: str) -> None:
+            self.column.way.back(0)
+            texts.forget()
+            self.relist()
+
+        self._ended = failed
+
+        def show(found: list[Search], kept: list, loose: list[Computation]) -> None:
+            if growth is not self.growth:
+                return
+            self.growth = None
+            marks = self.column.marks()
+            texts.renew(found, changed.searches, kept, loose)
+            self.column.follow(marks)
+            if to and self.column.overview:
+                self.column.overview.go(texts.walk(to), len(to))
+                self.column.draw()
+            elif to and self._picker is None:
+                self.column.go(texts.walk(to))
+            self._load_near()
+            picker = self._picker
+            if picker and picker.renew:
+                at = self._list().highlighted or 0
+                picker.choices = picker.renew()
+                self.refresh_picker(picker, at)
+                self._said_before = said  # what was said before the list came is over
+            self._tick()
+            self._tell_line()
+            self.say(said)
+
+        def work() -> None:
+            found = [self.desk.load(number) for number in wanted]
+            kept, loose = self.desk.kept(), self.desk.computed(_LOOSE)
+            if self.is_running:
+                self.call_from_thread(show, found, kept, loose)
+
+        self._start(work, growth.number)
+
     def _tell_line(self) -> None:
         """Say below the line what the keys do. A click does it too."""
         if not self.query("#line"):
@@ -1102,6 +1266,7 @@ class Tui(App[None]):
                 ("→←", "unfold, fold", ""),
                 ("Enter", "go there", "send"),
                 ("Tab", f"shows {shows}", "turn"),
+                ("Ctrl+D", "remove", "remove"),
                 ("Esc", "back", "stop"),
             ]
         if self.column.help:
@@ -1155,6 +1320,8 @@ class Tui(App[None]):
             ("Tab", "ask, or write your own reasoning"),
             ("Enter", "send the line, or open the page"),
             ("Ctrl+K", "I know this passage, or not any more"),
+            ("Ctrl+D", "remove this, with what hangs only below it"),
+            ("Ctrl+Z", "bring back what was removed"),
             ("Ctrl+T", "the whole tree"),
             ("Ctrl+N", "the top, for a question of its own"),
             ("Ctrl+O", "your earlier questions"),
@@ -1585,7 +1752,7 @@ class Tui(App[None]):
             return
         try:
             self.texts.take(self.desk.kept())
-            self.texts.loose = self.desk.computed(5)
+            self.texts.loose = self.desk.computed(_LOOSE)
         except Exception as error:
             unfinished = setup.is_unfinished(self.settings)
             later = "What you added cannot be searched yet. /setup does the rest."

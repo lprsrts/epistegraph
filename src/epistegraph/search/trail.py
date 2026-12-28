@@ -64,7 +64,7 @@ class Open:
 def save(store: Store, search: Search, person: str) -> None:
     """Write what is new in the search, and put the new numbers into it."""
     now = datetime.now(UTC).isoformat()
-    ids: list[tuple[Node | Need | Search, int]] = []  # given only when all is written
+    ids: list[tuple[Node | Need | Search | Reasoning, int]] = []  # given only when all is written
     with store.db as db:
         number = search.id
         if number is None:
@@ -76,6 +76,8 @@ def save(store: Store, search: Search, person: str) -> None:
             db.execute(
                 "INSERT INTO search_words VALUES (?, ?, ?)", (number, search.full, search.other)
             )
+        elif not db.execute("SELECT 1 FROM search WHERE id = ?", (number,)).fetchone():
+            raise ValueError("this question was removed")
         shared = _is_shared(store, number)
         numbers = [0]
         pieces = _pieces(search)
@@ -123,10 +125,13 @@ def save(store: Store, search: Search, person: str) -> None:
                     ids.append((need, id))
                 else:
                     db.execute("UPDATE need SET looked = ? WHERE id = ?", (need.looked, id))
+                # What was removed on another screen does not come back.
                 db.executemany(
-                    "INSERT OR IGNORE INTO link VALUES (?, ?, ?, ?)",
+                    "INSERT OR IGNORE INTO link SELECT id, ?, ?, ? FROM need WHERE id = ?"
+                    " AND NOT EXISTS (SELECT 1 FROM refused WHERE need = need.id AND node = ?)",
                     [
-                        (id, numbers[link.node], k, said(link.node, link.quote))
+                        (numbers[link.node], k, said(link.node, link.quote), id)
+                        + (numbers[link.node],)
                         for k, link in enumerate(need.links)
                     ],
                 )
@@ -140,12 +145,13 @@ def save(store: Store, search: Search, person: str) -> None:
             )
         for some in search.reasonings:
             if not some.at:
-                db.execute(
+                made = db.execute(
                     "INSERT INTO reasoning(person, search, node, text, at, read_with)"
                     " VALUES (?, ?, ?, ?, ?, ?)",
                     (person, number, numbers[some.node] or None)
                     + (some.text, now, _packed(search, some, numbers, said)),
-                )
+                ).lastrowid
+                ids.append((some, made))
     for some, id in ids:
         some.id = id
     for some in brought:
@@ -294,7 +300,8 @@ def load(store: Store, map: "Joined", person: str, number: int) -> Search:
         search.given, search.about = way(store, parent, under)
         search.thread = thread(store, parent)
     rows = store.db.execute(
-        "SELECT node, text, at, read_with FROM reasoning WHERE search = ? ORDER BY id", (number,)
+        "SELECT node, text, at, read_with, id FROM reasoning WHERE search = ? ORDER BY id",
+        (number,),
     ).fetchall()
     _put_beside(store, map, person, search, rows)
     _check(map, search)
@@ -303,8 +310,8 @@ def load(store: Store, map: "Joined", person: str, number: int) -> Search:
         "SELECT id, question, under FROM search WHERE parent = ? ORDER BY id", (number,)
     ):
         search.further.setdefault(by_id.get(node, 0), []).append((further, asked))
-    for some, (node, *_) in zip(search.reasonings, rows, strict=True):
-        some.node = by_id.get(node, 0)
+    for some, (node, *_, id) in zip(search.reasonings, rows, strict=True):
+        some.node, some.id = by_id.get(node, 0), id
     search.computed = computations(store, person, number)
     return search
 
@@ -349,6 +356,14 @@ def _fill(store: Store, map: "Joined", person: str, search: Search) -> None:
             values,
         ).fetchall():
             made = Need(words, wanted, other, looked=bool(looked), id=need)
+            made.refused = [
+                Place(*place)
+                for place in store.db.execute(
+                    "SELECT page, section, para FROM refused JOIN node ON node.id = refused.node"
+                    " WHERE need = ?",
+                    (need,),
+                )
+            ]
             left_out = False
             for node, quote, page in store.db.execute(
                 "SELECT node, quote, page FROM link JOIN node ON node.id = link.node"
@@ -386,7 +401,7 @@ def _put_beside(
     passage from the time when they were not kept is taken from the map, and when it is not there
     any more, the piece that was shown is all that is left of it.
     """
-    read = [(json.loads(packed), text, at) for _, text, at, packed in rows]
+    read = [(json.loads(packed), text, at) for _, text, at, packed, _ in rows]
     pieces = [some for data, _, _ in read for some in data["beside"] + data["untouched"]]
     pieces = [(Place(**some["place"]), some) for some in pieces if some["place"]]
     numbers = {some["node"] for _, some in pieces if some.get("node") is not None}
@@ -632,11 +647,12 @@ def thread(store: Store, parent: int | None) -> list[tuple[int, str]]:
 
 def keep_computation(store: Store, person: str, search: int | None, done: Computation) -> None:
     """Keep a computation, with the search that it was made in when there is one."""
+    packed = {key: some for key, some in asdict(done).items() if key != "id"}
     with store.db as db:
-        db.execute(
+        done.id = db.execute(
             "INSERT INTO computation(person, search, done, at) VALUES (?, ?, ?, ?)",
-            (person, search, json.dumps(asdict(done)), datetime.now(UTC).isoformat()),
-        )
+            (person, search, json.dumps(packed), datetime.now(UTC).isoformat()),
+        ).lastrowid
 
 
 def computations(
@@ -644,10 +660,11 @@ def computations(
 ) -> list[Computation]:
     """Return the last computations of a search, or those without one, the oldest first."""
     rows = store.db.execute(
-        "SELECT done FROM computation WHERE person = ? AND search IS ? ORDER BY id DESC LIMIT ?",
+        "SELECT done, id FROM computation WHERE person = ? AND search IS ?"
+        " ORDER BY id DESC LIMIT ?",
         (person, search, most),
     ).fetchall()
-    kept = [json.loads(row[0]) for row in reversed(rows)]
+    kept = [json.loads(done) | {"id": id} for done, id in reversed(rows)]
     return [Computation(**{**some, "shown": Answer(**some["shown"])}) for some in kept]
 
 

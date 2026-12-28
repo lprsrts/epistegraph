@@ -93,6 +93,8 @@ Type a question and press Enter. Type `/` for the commands. The closest one stay
 | Tab | turns the line between a question and your own reasoning |
 | Enter | sends the line. When it is empty, opens the source: the page of a PDF or a wiki article in the browser, the line of any other file in Zed, VS Code, Cursor or Sublime Text |
 | Ctrl+K | notes the passage as known, or takes that back |
+| Ctrl+D | removes the text that you read, or the marked line of a list, with what hangs only below it. A passage does not come back for the same words when you look for them again |
+| Ctrl+Z | brings back what you removed, one after the other, until you leave |
 | Ctrl+T | shows the whole tree. Type to find a text in it |
 | Ctrl+N | goes to the top, where the next question stands on its own |
 | Ctrl+O | lists your earlier questions |
@@ -100,7 +102,7 @@ Type a question and press Enter. Type `/` for the commands. The closest one stay
 
 Every passage is a place to go on from, also one that stands beside your reasoning: ask about it, write about it, and do the same with the passages that this brings, as deep as you like. A search goes on when you walk away from it, and what it finds waits where you asked.
 
-A question can go on from what you see, so "why?" is enough. Everything you find is kept, and later searches build on it.
+A question can go on from what you see, so "why?" is enough. Everything you find is kept until you remove it. That takes it out of this one search: your sources, your other searches and what you marked as known stay as they are.
 
 The colours mean the same in every theme: one for the words that lead to a passage, one for what is missing, and one for what you wrote yourself. By default the screen takes the background and the colours of your terminal, also when it is transparent, and follows it when it turns dark or light. `/theme` changes that: choose one theme for always, or under `auto when dark` and `auto when light` one for each, such as `night` and `paper`, the colours of the owl.
 
@@ -114,6 +116,7 @@ epistegraph ask --after 3 "But ...?"    # go on from search 3
 epistegraph reason 3 "I think ..."      # your reasoning on search 3
 epistegraph ask --after 3 --on 5 "why?" # about passage 5 of search 3, as `show` numbers it
 epistegraph show 3 --json               # the whole search, for another program
+epistegraph searches --remove 3 7       # for good, with what was asked from them
 epistegraph add                         # what is new in the folders you added
 epistegraph compute "integrate(x**3/(exp(x) - 1), (x, 0, oo))"
 ```
@@ -232,6 +235,7 @@ src/epistegraph/
   search/    from a question back to what it rests on
     backward.py    the search, with every prompt it uses
     trail.py       keeps searches, reasoning and what you know
+    removal.py     takes something out of them, and brings it back
     tree.py        everything you asked and found as one tree, and the way through it
     desk.py        what the screen and the commands both do with a search
     compute.py     SymPy, behind a list of allowed names

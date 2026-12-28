@@ -19,7 +19,7 @@ from ..sources.libraries import Library
 from ..sources.map import Map
 from ..sources.passage import Passage, Place
 from ..store import Store
-from . import compute, trail
+from . import compute, removal, trail
 from .backward import Need, Node, Room, Search, Searcher, Sentence
 from .compute import Computation
 
@@ -151,6 +151,15 @@ class Desk:
                 trail.save(store, search, self._person)
             trail.know(store, self._person, node.id, not node.known)
         node.known = not node.known
+
+    def remove(self, part: removal.Part, only_look: bool = False) -> removal.Removed:
+        """Remove a part of the tree with what hangs only below it, or say what would go."""
+        with self._open() as (_, store):
+            return removal.remove(store, self._person, part, only_look)
+
+    def restore(self, gone: removal.Removed) -> None:
+        with self._open() as (_, store):
+            removal.restore(store, gone)
 
     def libraries(self) -> list[Library]:
         with self._open() as (_, store):

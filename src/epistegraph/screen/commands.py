@@ -116,15 +116,20 @@ class Commands:
     # Searches and what is known.
 
     def searches(self) -> None:
-        kept = self._app.desk.kept()
-        choices = [
-            Choice(
-                some.id, f"{'  ' * some.depth}{some.question}", f"{some.at[:10]}  {some.library}"
-            )
-            for some in kept
-        ]
+        def listed() -> list[Choice]:
+            return [
+                Choice(
+                    some.id,
+                    f"{'  ' * some.depth}{some.question}",
+                    f"{some.at[:10]}  {some.library}",
+                )
+                for some in self._app.desk.kept()
+            ]
+
         where = f" in {self._app.desk.library.name}" if self._app.desk.library else ""
-        self._app.pick(Picker(f"Your searches{where}", self._app.load, choices, none="None yet."))
+        picker = Picker(f"Your searches{where}", self._app.load, listed(), none="None yet.")
+        picker.drop, picker.renew = self._app.remove_question, listed
+        self._app.pick(picker)
 
     def open(self) -> None:
         def look() -> list[Choice]:

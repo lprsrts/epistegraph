@@ -33,7 +33,8 @@ class Picker:
     composer at the beginning, and `secret` hides what is typed. `loading` is shown as long as the
     choices are looked up, and `none` when there are none. `back` opens what Escape goes back to.
     With `always` something is shown for every typed text. `seen` gets the value of each choice that
-    the person comes past, and None when the picker closes.
+    the person comes past, and None when the picker closes. `drop` removes the marked choice, and
+    `renew` reads the choices again after that.
     """
 
     title: str
@@ -49,6 +50,8 @@ class Picker:
     back: Callable[[], None] | None = None
     always: bool = False
     seen: Callable[[Any], None] | None = None
+    drop: Callable[[Any], None] | None = None
+    renew: Callable[[], Sequence[Choice]] | None = None
 
     def shown(self, text: str) -> list[Choice]:
         """Return the choices for what is typed. An unchanged `start` leaves out none."""

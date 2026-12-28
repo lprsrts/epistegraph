@@ -92,13 +92,15 @@ class Answer:
 @dataclass(slots=True)
 class Computation:
     """A line and what it gives. `typed` is what the person wrote, when a model made the line of it.
-    Without an `answer` it only waits for the person to agree with it.
+    Without an `answer` it only waits for the person to agree with it. `id` is its number in the
+    store.
     """
 
     line: str
     shown: Answer
     typed: str = ""
     done: bool = False
+    id: int | None = None
 
 
 def translate(

@@ -21,7 +21,7 @@ from unicodedata import normalize
 from . import config, system
 from .models import download, install, jobs, manage, reading
 from .models import embed as embedding
-from .search import trail
+from .search import removal, trail
 from .search.backward import Search
 from .search.compute import Unreadable
 from .search.desk import at_desk
@@ -265,6 +265,26 @@ def show_searches(person: str, words: Sequence[str], settings: config.Settings) 
         print(f"{some.id:>4}  {some.at[:10]}  {'    ' * some.depth}{one_line(some.question)}")
     if not shown:
         print("No search has these words." if found else "There are no searches yet.")
+
+
+def remove_searches(
+    person: str, numbers: Sequence[int], settings: config.Settings, agree: Callable[[str], bool]
+) -> None:
+    """Remove searches with all that was asked, written and computed in them."""
+    with Store(settings.state, settings.map.stem) as store:
+        names = {some.id: some.question for some in trail.kept(store, person)}
+        if wrong := [number for number in numbers if number not in names]:
+            raise ValueError(f"there is no search {wrong[0]}, so nothing was removed")
+        gone: set[int] = set()
+        for number in dict.fromkeys(numbers):
+            if number in gone:  # with one that it was asked from
+                continue
+            part = removal.Part("question", number)
+            would = removal.remove(store, person, part, only_look=True)
+            name = f"“{one_line(names[number])}”{would.with_it}"
+            if agree(f"Remove {name}? It cannot be brought back."):
+                gone.update(removal.remove(store, person, part).searches)
+                print(f"Removed {name}.")
 
 
 def login(provider: str, settings: config.Settings) -> None:
@@ -990,6 +1010,14 @@ def main(argv: list[str] | None = None) -> None:
     computing.add_argument("--json", action="store_true")
     past = commands.add_parser("searches", help="list your searches")
     past.add_argument("words", nargs="*", metavar="WORD", help="only what has all these words")
+    past.add_argument(
+        "--remove",
+        type=int,
+        nargs="+",
+        metavar="NUMBER",
+        help="remove these searches, with all that was asked from them and written in them",
+    )
+    past.add_argument("--yes", action="store_true", help="remove them without a question")
     screen = commands.add_parser("tui", help="search on a screen, and open each source")
     leaving = commands.add_parser("open", help="show what is still open in all your searches")
     leaving.add_argument("--library", metavar="NAME", help="only searches in this library")
@@ -1149,7 +1177,10 @@ def main(argv: list[str] | None = None) -> None:
                 compute(args.text, args.number, args.yes, args.json, args.person)
         case "searches":
             with plain_errors("The command"):
-                show_searches(args.person, args.words, config.read())
+                if args.remove:
+                    remove_searches(args.person, args.remove, config.read(), agree)
+                else:
+                    show_searches(args.person, args.words, config.read())
         case "tui":
             with plain_errors("The screen"):
                 tui(args.person)

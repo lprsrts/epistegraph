@@ -15,6 +15,7 @@ from dataclasses import dataclass, field
 from ..sources.figures import Figure
 from .backward import Need, Node, Reasoning, Search
 from .compute import Computation
+from .removal import Part
 from .trail import Kept
 
 NEAR = 3  # texts that reading on goes below the question, or below the last one that was chosen
@@ -159,6 +160,97 @@ class Tree:
         if spot.kind == "question" and self.searches[spot.search].id is None:
             del self.searches[spot.search]
 
+    # What is removed and brought back.
+
+    def number(self, key: int) -> int | None:
+        """The number of a search in the store."""
+        some = self.searches.get(key)
+        return some.id if some else key if key > 0 else None
+
+    def part(self, above: Spot, branch: Branch) -> Part | None:
+        """What the store has to remove, so that a branch of the text `above` is not there."""
+        spot = branch.to
+        if spot is None or spot.kind == "top":
+            return None
+        number = self.number(spot.search)
+        match spot.kind:
+            case "question":
+                return Part("question", number)
+            case "passage" if branch.need:
+                node = self.node(spot)
+                return Part("passage", self.number(branch.search), branch.need.id, node.id)
+            case "passage":
+                made = self.reasoning(above)
+                n = made.untouched.index(spot.at) if branch.unused else branch.n
+                return Part("unused" if branch.unused else "beside", number, made.id, n=n)
+            case "reasoning":
+                return Part("reasoning", number, self.reasoning(spot).id)
+            case "figure":
+                return Part("figure", number, self.figure(spot).id)
+            case "figures":
+                return Part("figures", number)
+        return Part("computation", number, self.computation(spot).id)
+
+    def renew(
+        self,
+        found: Iterable[Search],
+        gone: Iterable[int],
+        kept: Iterable[Kept],
+        loose: list[Computation],
+    ) -> None:
+        """Take what the store has now: the searches that changed and all questions. A spot can say
+        another text then, so whoever keeps one takes its `mark` before, and `find`s it after.
+        """
+        for number in gone:
+            key = self.key(number)
+            self.searches.pop(key, None)
+            self._questions.pop(key, None)
+        for search in found:
+            self.put(search)
+        self.take(kept)
+        self.loose = loose
+
+    def mark(self, spot: Spot) -> Hashable:
+        """What tells a text from all others, also after its search was read again."""
+        return spot.kind, spot.search, self._marks(spot.kind, spot.search).get(spot.at)
+
+    def find(self, mark: Hashable) -> Spot | None:
+        """The text with this mark, if it is still in its search."""
+        kind, key, name = mark
+        there = self._marks(kind, key)
+        return next((Spot(kind, key, at) for at, some in there.items() if some == name), None)
+
+    def _marks(self, kind: str, key: int) -> dict[int, Hashable]:
+        """What marks each text of a kind in a search, by its position."""
+        some = self.searches.get(key)
+        match kind:
+            case "passage" if some:
+                return {n: node.id or node.place for n, node in enumerate(some.nodes) if n}
+            case "reasoning" if some:
+                return {n: made.id for n, made in enumerate(some.reasonings)}
+            case "figure" if some:
+                return {n: figure.id for n, figure in enumerate(some.figures)}
+            case "computation" if some or not key:
+                done = some.computed if key else self.loose
+                return {n: one.id for n, one in enumerate(done)}
+            case "top":
+                return {0: ""}
+            case "question":
+                return {0: ""} if key in self._questions else {}
+            case "figures" if some and len(some.figures) > 1:
+                return {0: ""}
+        return {}
+
+    def walk(self, marks: Iterable[Hashable]) -> list[Spot]:
+        """Go down from the top along texts with these marks, as far as they are there."""
+        way = [TOP]
+        for mark in list(marks)[1:]:
+            spot = self.find(mark)
+            if spot is None or all(one.to != spot for one in self.branches(way[-1])):
+                break
+            way.append(spot)
+        return way
+
     # The texts.
 
     def node(self, spot: Spot) -> Node | None:
@@ -287,7 +379,8 @@ class Tree:
                     Branch(to, need.words, link.quote, need=need, search=key, node=node, n=n)
                 )
                 n += 1
-            if not need.links and (need.words or need.looked):
+            # Without words it is the whole question, which a new search looks for by itself.
+            if not need.links and (need.words or need.looked or need.id is not None):
                 found.append(
                     Branch(
                         words=need.words, looked=need.looked, need=need, search=key, node=node, n=n
@@ -393,6 +486,54 @@ class Way:
 
     def choose(self, spot: Spot, branch: Branch) -> None:
         self._chosen[spot] = branch.key
+
+    def led(self, at: int = -1) -> Branch | None:
+        """The branch that led to the text at a position of the way, None for the top."""
+        at %= len(self.spots)
+        if not at:
+            return None
+        above, name = self.spots[at - 1], self.tree.name(self.spots[at])
+        some = self.tree.branches(above)
+        fits = [one for one in some if one.to and self.tree.name(one.to) == name]
+        chosen = self.chosen(above)
+        return chosen if chosen in fits else next(iter(fits), None)
+
+    def marks(self) -> tuple[list[Hashable], dict[Hashable, tuple[Hashable, int]]]:
+        """Where the person is and what is chosen, in a form that outlasts `Tree.renew`."""
+        chosen = {}
+        for spot, key in self._chosen.items():
+            mark = self.tree.mark(spot)
+            if mark[-1] is None:
+                continue
+            keys = [one.key for one in self.tree.branches(spot)]
+            place = keys.index(key) if key in keys else 0
+            if isinstance(key, Spot):
+                key = "text", self.tree.mark(key)
+            else:
+                search, node, *rest = key
+                owner = Spot("passage", search, node) if node else Spot("question", search)
+                key = "words", self.tree.mark(owner), *rest
+            chosen[mark] = key, place
+        return [self.tree.mark(spot) for spot in self.spots], chosen
+
+    def follow(self, marks: tuple[list[Hashable], dict[Hashable, tuple[Hashable, int]]]) -> None:
+        """Stay at the same text after `Tree.renew`, or go to the last one above that is there.
+        Where the chosen branch went, the one that has its place now is chosen.
+        """
+        spots, chosen = marks
+        self.spots = self.tree.walk(spots)
+        self._base = min(self._base, len(self.spots) - 1)
+        self._chosen = {}
+        for mark, (key, place) in chosen.items():
+            if (spot := self.tree.find(mark)) is None:
+                continue
+            if (there := self.tree.find(key[1])) and key[0] == "words":
+                there = there.search, there.at, *key[2:]
+            some = self.tree.branches(spot)
+            if some and there not in (one.key for one in some):
+                there = some[min(place, len(some) - 1)].key
+            if there:
+                self._chosen[spot] = there
 
     def step(self, by: int) -> bool:
         """Choose the next branch of the text, or the one before."""
