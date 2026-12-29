@@ -87,7 +87,7 @@ Type a question and press Enter. Type `/` for the commands. The closest one stay
 | --- | --- |
 | Space | reads on: to the next passage that you have not read, up to three deep, and at the end to a line for your own words. When you went back or marked another line, it goes on from there |
 | Up, Down | choose other words of the text, or another line. In a long text they scroll |
-| Right | reads what stands below. On words without a passage, looks for one that gives it |
+| Right | reads what stands below. On words without a passage, looks for one that gives it: press it on several, and they are looked for together. When everything is read, it leads to the first words that are still open |
 | Left, Home | back up, and back to the question |
 | any letter | starts a question about the text that you read |
 | Tab | turns the line between a question and your own reasoning |
